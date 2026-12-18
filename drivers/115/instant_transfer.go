@@ -100,9 +100,11 @@ func (p *Plugin115) newCloudAdapter() *plugin115Adapter {
 			a.guests[g.name] = g
 		}
 	}
-	for _, g := range p.personalGuests {
-		if g != nil && g.name != "" {
-			a.guests[g.name] = g
+	for _, group := range p.personalGuests {
+		for _, g := range group {
+			if g != nil && g.name != "" {
+				a.guests[g.name] = g
+			}
 		}
 	}
 	return a
@@ -332,9 +334,15 @@ func (p *Plugin115) shouldUseInstantTransfer() bool {
 	return strings.EqualFold(strings.TrimSpace(mode), "on")
 }
 
-func (p *Plugin115) instantTransferTargetGuests(preferred *poolGuestEntry) []*poolGuestEntry {
-	if preferred != nil {
-		return []*poolGuestEntry{preferred}
+func (p *Plugin115) instantTransferTargetGuests(preferred ...*poolGuestEntry) []*poolGuestEntry {
+	out := make([]*poolGuestEntry, 0, len(preferred))
+	for _, g := range preferred {
+		if g != nil {
+			out = append(out, g)
+		}
+	}
+	if len(out) > 0 {
+		return out
 	}
 	return p.pickGuestsOrderedByLRU()
 }
@@ -376,7 +384,8 @@ func (p *Plugin115) getRedirectUrlByInstantTransferWithAdapter(ctx context.Conte
 		if guest == nil || guest.name == "" {
 			continue
 		}
-		cacheKey := instantRedirectCacheKey(sourcePath, sourceFile.Size, sourceFile.Sha1, guest.name, userAgent)
+		targetStateKey := guest.accountKey()
+		cacheKey := instantRedirectCacheKey(sourcePath, sourceFile.Size, sourceFile.Sha1, targetStateKey, userAgent)
 		if cached, ok := p.getInstantRedirectCache(cacheKey); ok {
 			if !force && time.Now().Before(cached.expireAt) && cached.downloadURL != "" {
 				return &instantTransferResult{
@@ -395,7 +404,7 @@ func (p *Plugin115) getRedirectUrlByInstantTransferWithAdapter(ctx context.Conte
 					if unchanged && i < len(ordered)-1 {
 						continue
 					}
-					p.storeInstantRedirectCache(cacheKey, sourcePath, sourceFile, guest.name, cached.targetPath, cached.pickCode, dlInfo)
+					p.storeInstantRedirectCache(cacheKey, sourcePath, sourceFile, targetStateKey, cached.targetPath, cached.pickCode, dlInfo)
 					trace := "instant file cache hit"
 					if force {
 						trace = "instant refresh ok"
@@ -421,8 +430,8 @@ func (p *Plugin115) getRedirectUrlByInstantTransferWithAdapter(ctx context.Conte
 			if existing, lookupErr := lookup.GetAccountFileInfo(ctx, guest.name, targetPath); lookupErr == nil && fileMatchesInstant(existing, filename, sourceFile.Size, sourceFile.Sha1) {
 				dlInfo, dlErr := adapter.GetDownloadInfo(ctx, guest.name, existing.PickCode, userAgent)
 				if dlErr == nil && dlInfo != nil && dlInfo.URL != "" {
-					p.saveGuestFileState(guest.name, targetDir, targetPath, existing)
-					p.storeInstantRedirectCache(cacheKey, sourcePath, sourceFile, guest.name, targetPath, existing.PickCode, dlInfo)
+					p.saveGuestFileState(targetStateKey, targetDir, targetPath, existing)
+					p.storeInstantRedirectCache(cacheKey, sourcePath, sourceFile, targetStateKey, targetPath, existing.PickCode, dlInfo)
 					return &instantTransferResult{
 						targetURL:   dlInfo.URL,
 						header:      dlInfo.Header,
@@ -438,7 +447,7 @@ func (p *Plugin115) getRedirectUrlByInstantTransferWithAdapter(ctx context.Conte
 		effectiveSourcePath := sourcePath
 		effectiveSourceFile := sourceFile
 		if canLookupAccounts {
-			if poolSource, poolFile := p.findPublicPoolSource(ctx, lookup, guest.name, targetPath, sourceFile); poolSource != "" {
+			if poolSource, poolFile := p.findPublicPoolSource(ctx, lookup, guest.name, targetStateKey, targetPath, sourceFile); poolSource != "" {
 				effectiveSourceAccount = poolSource
 				effectiveSourcePath = targetPath
 				effectiveSourceFile = poolFile
@@ -448,7 +457,7 @@ func (p *Plugin115) getRedirectUrlByInstantTransferWithAdapter(ctx context.Conte
 		result, err, _ := p.instantTransferGroup.Do(cacheKey, func() (any, error) {
 			sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), redirectResolveTimeout)
 			defer cancel()
-			return p.instantTransferOnce(sfCtx, adapter, effectiveSourceAccount, guest.name, effectiveSourcePath, sourcePath, filename, effectiveSourceFile, userAgent)
+			return p.instantTransferOnce(sfCtx, adapter, effectiveSourceAccount, guest.name, targetStateKey, effectiveSourcePath, sourcePath, filename, effectiveSourceFile, userAgent)
 		})
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", guest.name, err))
@@ -463,7 +472,10 @@ func (p *Plugin115) getRedirectUrlByInstantTransferWithAdapter(ctx context.Conte
 	return nil, fmt.Errorf("all target accounts failed: %s", strings.Join(failures, "; "))
 }
 
-func (p *Plugin115) instantTransferOnce(ctx context.Context, adapter Cloud115Adapter, sourceAccount, targetAccount, sourcePath, originalSourcePath, filename string, sourceFile *models.File, userAgent string) (*instantTransferResult, error) {
+func (p *Plugin115) instantTransferOnce(ctx context.Context, adapter Cloud115Adapter, sourceAccount, targetAccount, targetStateKey, sourcePath, originalSourcePath, filename string, sourceFile *models.File, userAgent string) (*instantTransferResult, error) {
+	if targetStateKey == "" {
+		targetStateKey = targetAccount
+	}
 	targetDir, targetPath := p.instantTransferTargetPath(originalSourcePath, filename)
 	dir, err := adapter.EnsureDir(ctx, targetAccount, targetDir)
 	if err != nil {
@@ -489,7 +501,7 @@ func (p *Plugin115) instantTransferOnce(ctx context.Context, adapter Cloud115Ada
 	if targetFile == nil || targetFile.PickCode == "" {
 		return nil, fmt.Errorf("instant transfer target pickCode empty")
 	}
-	p.saveGuestFileState(targetAccount, targetDir, targetPath, targetFile)
+	p.saveGuestFileState(targetStateKey, targetDir, targetPath, targetFile)
 
 	dlInfo, err := adapter.GetDownloadInfo(ctx, targetAccount, targetFile.PickCode, userAgent)
 	if err != nil {
@@ -498,8 +510,8 @@ func (p *Plugin115) instantTransferOnce(ctx context.Context, adapter Cloud115Ada
 	if dlInfo == nil || dlInfo.URL == "" {
 		return nil, fmt.Errorf("target download url empty")
 	}
-	cacheKey := instantRedirectCacheKey(originalSourcePath, sourceFile.Size, sourceFile.Sha1, targetAccount, userAgent)
-	p.storeInstantRedirectCache(cacheKey, originalSourcePath, sourceFile, targetAccount, targetPath, targetFile.PickCode, dlInfo)
+	cacheKey := instantRedirectCacheKey(originalSourcePath, sourceFile.Size, sourceFile.Sha1, targetStateKey, userAgent)
+	p.storeInstantRedirectCache(cacheKey, originalSourcePath, sourceFile, targetStateKey, targetPath, targetFile.PickCode, dlInfo)
 	return &instantTransferResult{
 		targetURL:   dlInfo.URL,
 		header:      dlInfo.Header,
@@ -529,7 +541,7 @@ func (p *Plugin115) instantTransferTargetPath(sourcePath, filename string) (stri
 	return clean115Path(filepath.Dir(targetPath)), targetPath
 }
 
-func (p *Plugin115) findPublicPoolSource(ctx context.Context, lookup cloud115AccountLookup, targetAccount, targetPath string, expected *models.File) (string, *models.File) {
+func (p *Plugin115) findPublicPoolSource(ctx context.Context, lookup cloud115AccountLookup, targetAccount, targetAccountKey, targetPath string, expected *models.File) (string, *models.File) {
 	var selected *poolGuestEntry
 	var selectedFile *models.File
 	var selectedAt time.Time
@@ -538,9 +550,21 @@ func (p *Plugin115) findPublicPoolSource(ctx context.Context, lookup cloud115Acc
 	guests := append([]*poolGuestEntry(nil), p.guestEntries...)
 	p.poolMu.RUnlock()
 
+	seenAccountKeys := make(map[string]struct{}, len(guests))
+	if targetAccountKey != "" {
+		seenAccountKeys[targetAccountKey] = struct{}{}
+	}
+
 	for _, guest := range guests {
 		if guest == nil || guest.name == "" || guest.name == targetAccount {
 			continue
+		}
+		accountKey := guest.accountKey()
+		if accountKey != "" {
+			if _, dup := seenAccountKeys[accountKey]; dup {
+				continue
+			}
+			seenAccountKeys[accountKey] = struct{}{}
 		}
 		file, err := lookup.GetAccountFileInfo(ctx, guest.name, targetPath)
 		if err == nil && fileMatchesInstant(file, expected.Name, expected.Size, expected.Sha1) {

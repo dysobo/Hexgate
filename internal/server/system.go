@@ -30,10 +30,10 @@ func buildConfiguredAccounts(cfg *gcfg.Config) []configuredAccountInfo {
 		return nil
 	}
 	var accounts []configuredAccountInfo
-	for _, c := range cfg.ActiveCookies() {
+	for _, acc := range cfg.LogicalMain115Accounts() {
 		accounts = append(accounts, configuredAccountInfo{
-			Name:    c.Name,
-			Enabled: c.Enabled,
+			Name:    acc.Name,
+			Enabled: true,
 			Type:    "cookie",
 		})
 	}

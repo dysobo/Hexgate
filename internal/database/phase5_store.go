@@ -514,6 +514,27 @@ func (s *DownloadEpisodePlanStore) ListByPlanKey(db *gorm.DB, planKey string) ([
 	return out, err
 }
 
+func (s *DownloadEpisodePlanStore) ListByPipelineJobID(db *gorm.DB, jobID uint) ([]DownloadEpisodePlan, error) {
+	if db == nil {
+		return nil, gorm.ErrInvalidDB
+	}
+	if jobID == 0 {
+		return nil, nil
+	}
+	var out []DownloadEpisodePlan
+	err := db.Where("pipeline_job_id = ?", jobID).
+		Order("file_index ASC, id ASC").
+		Find(&out).Error
+	return out, err
+}
+
+func (s *DownloadEpisodePlanStore) DeleteBySubscription(db *gorm.DB, subID uint) error {
+	if db == nil || subID == 0 {
+		return nil
+	}
+	return db.Where("subscription_id = ?", subID).Delete(&DownloadEpisodePlan{}).Error
+}
+
 func (s *DownloadEpisodePlanStore) ListRecentSummaries(db *gorm.DB, subID uint, limit int) ([]EpisodePlanSummary, error) {
 	if db == nil {
 		return nil, gorm.ErrInvalidDB

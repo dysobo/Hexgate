@@ -1,85 +1,88 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"golang.org/x/net/websocket"
-
 	"github.com/Qoo-330ml/Hexgate/internal/hexpool"
-	"github.com/Qoo-330ml/Hexgate/internal/hexpoolserver"
 	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
 )
 
 func TestSearchHexPoolByTMDBIDWithoutTitleFilterAndFallbackToTitle(t *testing.T) {
-	gwSrv, err := hexpoolserver.NewServer(hexpoolserver.Options{
-		DBPath:             ":memory:",
-		AdminToken:         "admin-secret",
-		PerHolderTimeout:   2 * time.Second,
-		TotalChallengeTime: 5 * time.Second,
-		ChallengeCooldown:  10 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("new hexpool gateway: %v", err)
-	}
-	defer gwSrv.Close()
-	ts := httptest.NewServer(gwSrv.Handler())
-	defer ts.Close()
+	var (
+		mu    sync.Mutex
+		items []hexpoolproto.ResourceMetadata
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/hexpool/v1/resources/batch-upsert":
+			var req hexpoolproto.BatchUpsertRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			items = append(items, req.Items...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(hexpoolproto.BatchUpsertResponse{Upserted: len(req.Items)})
 
-	// Create invite and register holder + requester
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/hexpool/admin/api/invites", bytes.NewReader([]byte(`{"max_uses":5}`)))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Admin-Token", "admin-secret")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("create invite: %v", err)
-	}
-	var inv struct {
-		Code string `json:"code"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&inv)
-	_ = resp.Body.Close()
+		case r.Method == http.MethodGet && r.URL.Path == "/hexpool/v1/resources":
+			q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+			mediaType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("media_type")))
+			tmdbID, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("tmdb_id")))
 
-	register := func(name string) hexpoolproto.RegisterNodeResponse {
-		body, _ := json.Marshal(hexpoolproto.RegisterNodeRequest{InviteCode: inv.Code, NodeName: name})
-		r, err := http.Post(ts.URL+"/hexpool/v1/nodes/register", "application/json", bytes.NewReader(body))
-		if err != nil {
-			t.Fatalf("register %s: %v", name, err)
+			mu.Lock()
+			var matched []hexpoolproto.ResourceItem
+			for _, it := range items {
+				if mediaType != "" && strings.ToLower(it.MediaType) != mediaType {
+					continue
+				}
+				if tmdbID > 0 && it.TMDBID != tmdbID {
+					continue
+				}
+				if q != "" {
+					if !strings.Contains(strings.ToLower(it.FileName), q) &&
+						!strings.Contains(strings.ToLower(it.TMDBTitle), q) &&
+						!strings.Contains(strings.ToLower(it.SHA1), q) {
+						continue
+					}
+				}
+				matched = append(matched, hexpoolproto.ResourceItem{
+					SHA1:               it.SHA1,
+					FileSize:           it.FileSize,
+					FileName:           it.FileName,
+					MediaType:          it.MediaType,
+					TMDBID:             it.TMDBID,
+					TMDBTitle:          it.TMDBTitle,
+					OnlineHoldersCount: 1,
+					TotalHoldersCount:  1,
+					UpdatedAt:          time.Now().Unix(),
+				})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(hexpoolproto.ResourceListResponse{
+				Items:    matched,
+				Total:    int64(len(matched)),
+				Page:     1,
+				PageSize: 20,
+			})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
-		defer r.Body.Close()
-		var out hexpoolproto.RegisterNodeResponse
-		_ = json.NewDecoder(r.Body).Decode(&out)
-		return out
-	}
-
-	holder := register("Holder")
-	requester := register("Requester")
-
-	// Connect holder WS so OnlineOnly=true sees it online.
-	wsURL := strings.Replace(ts.URL, "http://", "ws://", 1) + "/hexpool/v1/ws"
-	wsCfg, err := websocket.NewConfig(wsURL, "http://localhost/")
-	if err != nil {
-		t.Fatalf("ws config: %v", err)
-	}
-	wsCfg.Header.Set("Authorization", "Bearer "+holder.NodeToken)
-	wsConn, err := websocket.DialConfig(wsCfg)
-	if err != nil {
-		t.Fatalf("ws dial: %v", err)
-	}
-	defer wsConn.Close()
-	time.Sleep(60 * time.Millisecond)
+	}))
+	defer ts.Close()
 
 	// Publish:
 	// 1. Movie with exact TMDBID=438631, English filename, and empty TMDBTitle (no Chinese text at all).
 	// 2. Unscraped TV file with TMDBID=0 and Chinese filename.
-	gwHolder := hexpool.NewGatewayClient(ts.URL, holder.NodeToken, ts.Client())
-	_, err = gwHolder.BatchUpsert(context.Background(), []hexpoolproto.ResourceMetadata{
+	gwHolder := hexpool.NewGatewayClient(ts.URL, "holder-tok", ts.Client())
+	_, err := gwHolder.BatchUpsert(context.Background(), []hexpoolproto.ResourceMetadata{
 		{
 			SHA1:      "1111111111111111111111111111111111111111",
 			FileSize:  4 * 1024 * 1024 * 1024,
@@ -100,7 +103,7 @@ func TestSearchHexPoolByTMDBIDWithoutTitleFilterAndFallbackToTitle(t *testing.T)
 		t.Fatalf("batch upsert: %v", err)
 	}
 
-	gwReq := hexpool.NewGatewayClient(ts.URL, requester.NodeToken, ts.Client())
+	gwReq := hexpool.NewGatewayClient(ts.URL, "requester-tok", ts.Client())
 
 	// Case 1: Search with TMDBID=438631 and Chinese title "沙丘" -> MUST match English filename via TMDBID.
 	items1, err := searchHexPoolWithClient(context.Background(), gwReq, 438631, "movie", "沙丘")

@@ -118,21 +118,21 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
             summary={`巡检 ${config.emby_monitor.check_interval}s · IPv6 /${config.emby_monitor.ipv6_prefix_length} · 同播限制${config.emby_monitor.concurrent_stream.enabled ? "已开" : "关闭"}`}
             contentClassName="space-y-4"
           >
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 min-[400px]:grid-cols-2 sm:grid-cols-4">
               <div className="space-y-1.5">
-                <Label>巡检间隔（秒）</Label>
+                <Label className="text-xs leading-snug">巡检间隔（秒）</Label>
                 <Input type="number" min={1} value={config.emby_monitor.check_interval} onChange={e => updateConfig(["emby_monitor", "check_interval"], Number(e.target.value) || 10)} />
               </div>
               <div className="space-y-1.5">
-                <Label>IPv6 前缀长度</Label>
+                <Label className="text-xs leading-snug">IPv6 前缀长度</Label>
                 <Input type="number" min={32} max={128} value={config.emby_monitor.ipv6_prefix_length} onChange={e => updateConfig(["emby_monitor", "ipv6_prefix_length"], Number(e.target.value) || 64)} />
               </div>
               <div className="space-y-1.5">
-                <Label>IP 查询超时（秒）</Label>
+                <Label className="text-xs leading-snug">IP 查询超时（秒）</Label>
                 <Input type="number" min={1} value={config.ip_location.timeout} onChange={e => updateConfig(["ip_location", "timeout"], Number(e.target.value) || 3)} />
               </div>
               <div className="space-y-1.5">
-                <Label>IP 缓存（秒）</Label>
+                <Label className="text-xs leading-snug">IP 缓存（秒）</Label>
                 <Input type="number" min={60} value={config.ip_location.cache_ttl} onChange={e => updateConfig(["ip_location", "cache_ttl"], Number(e.target.value) || 86400)} />
               </div>
             </div>

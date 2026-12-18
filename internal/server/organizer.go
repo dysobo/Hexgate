@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/organizer"
+	"github.com/Qoo-330ml/Hexgate/internal/strm"
 	"github.com/gin-gonic/gin"
 )
 
@@ -109,11 +112,23 @@ func reorganizeOrganizerRecord(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	var oldPath string
+	var origPipelineJobID uint
+	if store != nil {
+		if orig, gErr := store.GetOrganizerRecord(uint(id64)); gErr == nil && orig != nil {
+			oldPath = firstNonEmpty(orig.CurrentPath, orig.TargetPath)
+			origPipelineJobID = orig.PipelineJobID
+		}
+	}
 	record, err := orgService.ReorganizeRecord(c.Request.Context(), uint(id64), req)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	// Downstream linkage: clean old .strm + notify Emby removal, trigger incremental STRM for new path,
+	// and reconcile any linked pipeline / subscription wanted item.
+	go postReorganizeRecordLinkage(record, oldPath, origPipelineJobID)
+
 	hexlog.New("success", "organizer", "organizer.manual_reorganize").
 		Narrative("已手动重新整理记录 #%d：「%s」已归档至 %s", record.ID, record.OriginalName, hexlog.PathLeaf(record.CurrentPath)).
 		FlowLabeled("手动重整", firstNonEmpty(record.OriginalPath, record.OriginalName), record.CurrentPath).
@@ -123,6 +138,54 @@ func reorganizeOrganizerRecord(c *gin.Context) {
 		).
 		Emit(store)
 	c.JSON(http.StatusOK, gin.H{"message": "重新整理完成", "record": record})
+}
+
+func postReorganizeRecordLinkage(record *database.OrganizerRecord, oldPath string, pipelineJobID uint) {
+	if record == nil {
+		return
+	}
+	cfg, err := gcfg.Load(configPath)
+	if err != nil {
+		return
+	}
+	var task gcfg.OrganizerTask
+	hasTask := record.TaskIndex >= 0 && record.TaskIndex < len(cfg.Organizer.Tasks)
+	if hasTask {
+		task = cfg.Organizer.Tasks[record.TaskIndex]
+	}
+	newPath := strings.TrimSpace(firstNonEmpty(record.CurrentPath, record.TargetPath))
+	if oldPath != "" && !strings.EqualFold(strings.Trim(oldPath, "/"), strings.Trim(newPath, "/")) {
+		cleanupStrmAndEmbyForRemotePath(cfg, task.DriverName, oldPath, "")
+	}
+	if newPath != "" && hasTask {
+		if task.TaskType == "local" {
+			notifyEmbyStrmGenerated(cfg, filepath.Dir(newPath))
+		} else {
+			entry := strm.MediaEntry{
+				Path:          newPath,
+				PickCode:      record.PickCode,
+				MediaType:     record.MediaType,
+				TMDBID:        record.TMDBID,
+				PipelineJobID: pipelineJobID,
+			}
+			for _, strmIdx := range matchingStrmTaskIndexes(cfg, task) {
+				_ = runQueuedStrmTaskForEntries(context.Background(), strmIdx, []strm.MediaEntry{entry})
+			}
+		}
+	}
+	if store != nil && store.DB != nil && newPath != "" {
+		if oldPath != "" {
+			_ = store.DB.Model(&database.SubscriptionWantedItem{}).
+				Where("current_file_path IN ?", []string{oldPath, "/" + strings.TrimLeft(oldPath, "/"), strings.TrimLeft(oldPath, "/")}).
+				Update("current_file_path", newPath).Error
+		}
+		if pipelineJobID > 0 {
+			if job, jErr := store.GetMediaPipelineJob(pipelineJobID); jErr == nil && job != nil &&
+				(job.Status == database.MediaPipelineStatusFailed || job.Status == database.MediaPipelineStatusNeedsReview) {
+				setMediaPipelineState(job.ID, database.MediaPipelineStageCompleted, database.MediaPipelineStatusSucceeded)
+			}
+		}
+	}
 }
 
 func cancelOrganizerTask(c *gin.Context) {
@@ -165,15 +228,14 @@ func runOrganizerAutoStrm(taskIndex int, result organizer.RunResult) {
 			Emit(store)
 		return
 	}
-	if task.StrmTaskIndex < 0 || task.StrmTaskIndex >= len(cfg.Strm.Tasks) {
+	strmIndexes := matchingStrmTaskIndexes(cfg, task)
+	if len(strmIndexes) == 0 {
 		hexlog.New("warn", "strm", "strm.auto_skipped").
 			Narrative("整理任务 %s 未绑定有效的 STRM 任务，已跳过自动生成", taskLabel).
 			Group("归属", hexlog.F("整理任务", taskLabel), hexlog.F("原因", "未绑定有效 STRM 任务")).
 			Emit(store)
 		return
 	}
-	strmTask := cfg.Strm.Tasks[task.StrmTaskIndex]
-	strmLabel := formatLogTaskLabel(task.StrmTaskIndex, strmTask.Name)
 	entryCount := len(result.StrmEntries)
 	if entryCount == 0 {
 		entryCount = len(result.StrmPaths)
@@ -181,26 +243,30 @@ func runOrganizerAutoStrm(taskIndex int, result organizer.RunResult) {
 	if entryCount == 0 {
 		hexlog.New("info", "strm", "strm.auto_skipped").
 			Narrative("整理任务 %s 本次无新归档文件，已跳过增量 STRM 生成", taskLabel).
-			Group("归属", hexlog.F("整理任务", taskLabel), hexlog.F("STRM 任务", strmLabel)).
+			Group("归属", hexlog.F("整理任务", taskLabel)).
 			Emit(store)
 		return
 	}
-	hexlog.New("info", "strm", "strm.auto_start").
-		Narrative("整理任务 %s 完成，已自动联动增量 STRM「%s」（待处理 %d 个新文件）", taskLabel, firstNonEmpty(strmTask.Name, strmLabel), entryCount).
-		Metric("新增文件", fmt.Sprintf("%d 个", entryCount)).
-		Group("联动", hexlog.F("整理任务", taskLabel), hexlog.F("STRM 任务", strmLabel)).
-		Emit(store)
-	var strmErr error
-	if len(result.StrmEntries) > 0 {
-		strmErr = runStrmTaskForEntriesBlocking(context.Background(), task.StrmTaskIndex, result.StrmEntries)
-	} else {
-		strmErr = runStrmTaskForPathsBlocking(context.Background(), task.StrmTaskIndex, result.StrmPaths)
-	}
-	if strmErr != nil {
-		hexlog.New("error", "strm", "strm.auto_failed").
-			Narrative("整理完成后自动触发的 STRM 任务 %s 执行失败", strmLabel).
+	for _, strmIdx := range strmIndexes {
+		strmTask := cfg.Strm.Tasks[strmIdx]
+		strmLabel := formatLogTaskLabel(strmIdx, strmTask.Name)
+		hexlog.New("info", "strm", "strm.auto_start").
+			Narrative("整理任务 %s 完成，已自动联动增量 STRM「%s」（待处理 %d 个新文件）", taskLabel, firstNonEmpty(strmTask.Name, strmLabel), entryCount).
+			Metric("新增文件", fmt.Sprintf("%d 个", entryCount)).
 			Group("联动", hexlog.F("整理任务", taskLabel), hexlog.F("STRM 任务", strmLabel)).
-			Error(strmErr).
 			Emit(store)
+		var strmErr error
+		if len(result.StrmEntries) > 0 {
+			strmErr = runQueuedStrmTaskForEntries(context.Background(), strmIdx, result.StrmEntries)
+		} else {
+			strmErr = runQueuedStrmTaskForPaths(context.Background(), strmIdx, result.StrmPaths)
+		}
+		if strmErr != nil {
+			hexlog.New("error", "strm", "strm.auto_failed").
+				Narrative("整理完成后自动触发的 STRM 任务 %s 执行失败", strmLabel).
+				Group("联动", hexlog.F("整理任务", taskLabel), hexlog.F("STRM 任务", strmLabel)).
+				Error(strmErr).
+				Emit(store)
+		}
 	}
 }

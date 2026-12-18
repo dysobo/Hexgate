@@ -116,15 +116,15 @@ export default function SchedulePicker({ schedule, cronExpr, onScheduleChange, o
           )}
 
           {mode === "daily" && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Label className="text-xs whitespace-nowrap">每天</Label>
               <Input
                 type="time"
                 value={dailyTime}
                 onChange={(e) => handleDailyTimeChange(e.target.value)}
-                className="min-w-[8.5rem] w-auto h-8 text-xs"
+                className="min-w-[8.5rem] w-auto h-9 sm:h-8 text-xs"
               />
-              <span className="text-xs text-muted-foreground">执行</span>
+              <span className="text-xs whitespace-nowrap text-muted-foreground">执行</span>
             </div>
           )}
 

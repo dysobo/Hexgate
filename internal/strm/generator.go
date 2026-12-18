@@ -329,8 +329,12 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 		content := fmt.Sprintf("%s/strm/api/302?path=%s",
 			redirectHost, escapeStrmQueryValue(entry.Path))
 		if strings.TrimSpace(entry.StorageName) != "" {
+			storagePath := strings.TrimSpace(entry.Path)
+			if storagePath != "" && !strings.HasPrefix(storagePath, "/") {
+				storagePath = "/" + storagePath
+			}
 			content = fmt.Sprintf("%s/strm/api/302?storage=%s&path=%s",
-				redirectHost, escapeStrmQueryValue(strings.TrimSpace(entry.StorageName)), escapeStrmQueryValue(entry.Path))
+				redirectHost, escapeStrmQueryValue(strings.TrimSpace(entry.StorageName)), escapeStrmQueryValue(storagePath))
 		} else if preferPickCode && entry.PickCode != "" {
 			content = fmt.Sprintf("%s/strm/api/302?pickcode=%s&path=%s",
 				redirectHost, escapeStrmQueryValue(entry.PickCode), escapeStrmQueryValue(entry.Path))
@@ -377,7 +381,7 @@ func WriteStrmFilesDetailed(redirectHost string, mode string, stripPrefix int, a
 
 func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir string, entries []MediaEntry, task TaskConfig, cfg GenConfig, log LogFunc) (*GenerateStats, error) {
 	startTime := time.Now()
-	stats := &GenerateStats{}
+	stats := &GenerateStats{Incremental: true}
 	cleanRoot := cleanRemotePath(rootPath)
 
 	label := task.Name
@@ -404,14 +408,19 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 			return stats, err
 		}
 		entry.Path = cleanRemotePath(entry.Path)
-		if entry.Path == "" || seen[entry.Path] {
+		if entry.Path == "" {
 			continue
 		}
-		seen[entry.Path] = true
-		if !pathWithinRoot(entry.Path, cleanRoot) {
+		if mapped, ok := remapEntryPathToRoot(entry.Path, cleanRoot); ok {
+			entry.Path = mapped
+		} else {
 			log("跳过 (不在 STRM 任务来源内): %s", entry.Path)
 			continue
 		}
+		if seen[entry.Path] {
+			continue
+		}
+		seen[entry.Path] = true
 		if !IsMediaFile(filepath.Base(entry.Path), cfg.MediaExtMap) {
 			log("跳过非媒体文件: %s", entry.Path)
 			continue
@@ -450,6 +459,50 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 		SavePickCodesToDB(allMedia, log)
 	}
 
+	if task.DownloadMetadata && len(allMedia) > 0 && len(cfg.MetadataExtMap) > 0 {
+		metaSeen := make(map[string]bool)
+		var metaFiles []MediaEntry
+		checkedDirs := make(map[string]bool)
+		for _, m := range allMedia {
+			parentDir := cleanRemotePath(filepath.Dir(m.Path))
+			if parentDir == "" || parentDir == "." || checkedDirs[parentDir] {
+				continue
+			}
+			checkedDirs[parentDir] = true
+			dirFile, dErr := drv.GetFileByPath(ctx, parentDir)
+			if dErr != nil || dirFile == nil || !dirFile.IsDir() {
+				continue
+			}
+			children, lErr := drv.ListFiles(ctx, dirFile.ID)
+			if lErr != nil {
+				continue
+			}
+			for _, ch := range children {
+				if ch.IsDir() || !IsMediaFile(ch.Name, cfg.MetadataExtMap) {
+					continue
+				}
+				childPath := cleanRemotePath(parentDir + "/" + ch.Name)
+				if metaSeen[childPath] {
+					continue
+				}
+				metaSeen[childPath] = true
+				metaFiles = append(metaFiles, MediaEntry{
+					Path:        childPath,
+					PickCode:    ch.PickCode,
+					StorageName: m.StorageName,
+				})
+			}
+		}
+		if len(metaFiles) > 0 {
+			stats.MetadataTotal = len(metaFiles)
+			dl, sk, ov, fl := DownloadMetadataFiles(ctx, drv, task.StripPrefix, metaFiles, outputDir, cleanRoot, log)
+			stats.MetadataDownloaded = dl
+			stats.MetadataSkipped = sk
+			stats.MetadataOverwritten = ov
+			stats.MetadataFailed = fl
+		}
+	}
+
 	elapsed := time.Since(startTime).Round(time.Millisecond)
 	stats.Duration = elapsed
 	log("耗时 %v → 新增 %d, 覆盖 %d, 跳过 %d, 失败 %d", elapsed, created, overwritten, skipped, stats.Failed)
@@ -458,6 +511,39 @@ func GenerateForEntries(ctx context.Context, drv StrmDriver, rootPath, outputDir
 	}
 
 	return stats, nil
+}
+
+// remapEntryPathToRoot checks whether entryPath is already under cleanRoot, and otherwise
+// handles cross-storage mount prefix separation (e.g. 115 organizer path "媒体库/剧集/Show/S01E01.mkv"
+// vs OpenList/WebDAV playback STRM root "115/媒体库/剧集").
+func remapEntryPathToRoot(entryPath, cleanRoot string) (string, bool) {
+	if pathWithinRoot(entryPath, cleanRoot) {
+		return entryPath, true
+	}
+	if cleanRoot == "" || entryPath == "" {
+		return entryPath, false
+	}
+	rootParts := strings.Split(cleanRoot, "/")
+	entryParts := strings.Split(entryPath, "/")
+	// Find the longest non-empty suffix of cleanRoot that matches a prefix of entryPath.
+	for i := 1; i < len(rootParts); i++ {
+		suffix := rootParts[i:]
+		if len(suffix) >= len(entryParts) {
+			continue
+		}
+		matched := true
+		for j := range suffix {
+			if !strings.EqualFold(suffix[j], entryParts[j]) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			prefix := strings.Join(rootParts[:i], "/")
+			return cleanRemotePath(prefix + "/" + entryPath), true
+		}
+	}
+	return entryPath, false
 }
 
 func DownloadMetadataFiles(ctx context.Context, drv StrmDriver, stripPrefix int, files []MediaEntry, outputDir, cleanRoot string, log LogFunc) (downloaded, skipped, overwritten, failed int) {

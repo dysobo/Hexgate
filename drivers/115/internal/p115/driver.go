@@ -55,6 +55,74 @@ func init() {
 
 func SetLogger(l *zap.SugaredLogger) { log = l }
 
+// NormalizeCookieUID extracts the canonical numeric 115 user ID from a cookie string or raw UID value.
+func NormalizeCookieUID(cookie string) string {
+	cookie = strings.TrimSpace(cookie)
+	if cookie == "" {
+		return ""
+	}
+	var cr sdkdriver.Credential
+	if err := cr.FromCookie(cookie); err == nil {
+		if id := sdkdriver.ParseUserIDFromUID(cr.UID); id > 0 {
+			return strconv.FormatInt(id, 10)
+		}
+	}
+	cookieMap := parseCookieString(cookie)
+	if uid := strings.TrimSpace(cookieMap["UID"]); uid != "" {
+		if id := sdkdriver.ParseUserIDFromUID(uid); id > 0 {
+			return strconv.FormatInt(id, 10)
+		}
+	}
+	if id := sdkdriver.ParseUserIDFromUID(cookie); id > 0 {
+		return strconv.FormatInt(id, 10)
+	}
+	return ""
+}
+
+// ExtractCookieSSOEnt extracts the terminal/device ssoent code (e.g. "A1", "D1", "F1", "R1") from a cookie string.
+func ExtractCookieSSOEnt(cookie string) string {
+	cookie = strings.TrimSpace(cookie)
+	if cookie == "" {
+		return ""
+	}
+	var cr sdkdriver.Credential
+	if err := cr.FromCookie(cookie); err == nil {
+		if sso := sdkdriver.ParseSSOEntFromUID(cr.UID); sso != "" {
+			return sso
+		}
+	}
+	cookieMap := parseCookieString(cookie)
+	if uid := strings.TrimSpace(cookieMap["UID"]); uid != "" {
+		return sdkdriver.ParseSSOEntFromUID(uid)
+	}
+	return sdkdriver.ParseSSOEntFromUID(cookie)
+}
+
+// QuotaKeyForCookie returns the canonical 115 account quota/cooldown key.
+// Multiple terminal cookies belonging to the same 115 UID share the same key ("uid:<numeric_uid>").
+func QuotaKeyForCookie(cookie, accountName string) string {
+	if uid := NormalizeCookieUID(cookie); uid != "" {
+		return "uid:" + uid
+	}
+	accountName = strings.TrimSpace(accountName)
+	if accountName != "" {
+		return accountName
+	}
+	return "_default"
+}
+
+func (d *Driver115) GetQuotaKey() string {
+	d.mu.RLock()
+	cookie := d.cookie
+	uid := d.userID
+	accountName := d.accountName
+	d.mu.RUnlock()
+	if normalized := NormalizeCookieUID(uid); normalized != "" {
+		return "uid:" + normalized
+	}
+	return QuotaKeyForCookie(cookie, accountName)
+}
+
 func (d *Driver115) SetAccountName(name string) {
 	d.mu.Lock()
 	d.accountName = name
@@ -210,6 +278,7 @@ type Driver115 struct {
 	proxyHTTP   *http.Client
 	proxyStream *http.Client
 	apiLimiter  *priorityLimiter
+	qps         float64
 	// androidHealth 是 Android 取链接口的按账号熔断状态，只保护降级策略，不影响其他接口。
 	androidHealth    androidAPIHealth
 	dirCache         sync.Map
@@ -220,18 +289,20 @@ type Driver115 struct {
 func (d *Driver115) SetQPS(qps float64) {
 	if qps <= 0 {
 		d.mu.Lock()
+		d.qps = 0
 		d.apiLimiter = nil
 		d.mu.Unlock()
 		return
 	}
-	accountName := strings.TrimSpace(d.GetAccountName())
-	if accountName == "" {
+	quotaKey := strings.TrimSpace(d.GetQuotaKey())
+	if quotaKey == "" || quotaKey == "_default" {
 		d.mu.Lock()
+		d.qps = qps
 		d.apiLimiter = newPriorityLimiter(rate.NewLimiter(rate.Limit(qps), 1))
 		d.mu.Unlock()
 		return
 	}
-	key := accountName + "|" + strconv.FormatFloat(qps, 'f', -1, 64)
+	key := quotaKey + "|" + strconv.FormatFloat(qps, 'f', -1, 64)
 	sharedAPILimiters.Lock()
 	limiter := sharedAPILimiters.items[key]
 	if limiter == nil {
@@ -240,6 +311,7 @@ func (d *Driver115) SetQPS(qps float64) {
 	}
 	sharedAPILimiters.Unlock()
 	d.mu.Lock()
+	d.qps = qps
 	d.apiLimiter = limiter
 	d.mu.Unlock()
 }
@@ -260,6 +332,29 @@ type SpaceInfoResponse struct {
 	UsedSize    int64 `json:"used_size"`
 	FileCount   int64 `json:"file_count"`
 	FolderCount int64 `json:"folder_count"`
+}
+
+type LoginDeviceInfo struct {
+	IsCurrent int    `json:"is_current"`
+	Ssoent    string `json:"ssoent"`
+	Device    string `json:"device"`
+	Name      string `json:"name"`
+	IP        string `json:"ip"`
+	City      string `json:"city"`
+	Utime     int    `json:"utime"`
+	IsUnusual int    `json:"is_unusual"`
+}
+
+type AccountInfoResponse struct {
+	UserID       string            `json:"user_id"`
+	UserName     string            `json:"user_name"`
+	Face         string            `json:"face"`
+	LevelName    string            `json:"level_name"`
+	Expire       int64             `json:"expire"`
+	TotalSize    int64             `json:"total_size"`
+	UsedSize     int64             `json:"used_size"`
+	SSOEnt       string            `json:"ssoent,omitempty"`
+	LoginDevices []LoginDeviceInfo `json:"login_devices,omitempty"`
 }
 
 type ShareURLInfo struct {
@@ -347,7 +442,9 @@ func (d *Driver115) LoginCheck() error {
 
 	cli.Client.SetHeader("Referer", "https://115.com/")
 
-	attachRestyMiddleware(cli, accountName)
+	quotaKey := QuotaKeyForCookie(cookie, accountName)
+	RegisterAccountQuotaAlias(accountName, quotaKey)
+	attachRestyMiddleware(cli, accountName, quotaKey)
 
 	if err := cli.CookieCheck(); err != nil {
 		closeSDKClientIdle(cli)
@@ -361,16 +458,25 @@ func (d *Driver115) LoginCheck() error {
 
 	appVer := fetchLatestAppVerForClient(cli)
 
+	normalizedUID := cr.UID
+	if id := sdkdriver.ParseUserIDFromUID(cr.UID); id > 0 {
+		normalizedUID = strconv.FormatInt(id, 10)
+	}
+
 	d.mu.Lock()
 	oldCli := d.client
 	d.client = cli
-	d.userID = cr.UID
+	d.userID = normalizedUID
 	if userName != "" {
 		d.userName = userName
 	}
 	d.appVer = appVer
 	finalUserName := d.userName
+	qps := d.qps
 	d.mu.Unlock()
+	if qps > 0 {
+		d.SetQPS(qps)
+	}
 	if oldCli != nil && oldCli != cli {
 		closeSDKClientIdle(oldCli)
 	}
@@ -379,7 +485,27 @@ func (d *Driver115) LoginCheck() error {
 	return nil
 }
 
+const appVerCacheTTL = 24 * time.Hour
+
+var cachedAppVerState = struct {
+	sync.RWMutex
+	version   string
+	fetchedAt time.Time
+}{}
+
 func fetchLatestAppVerForClient(cli *sdkdriver.Pan115Client) string {
+	cachedAppVerState.RLock()
+	if cachedAppVerState.version != "" && time.Since(cachedAppVerState.fetchedAt) < appVerCacheTTL {
+		ver := cachedAppVerState.version
+		cachedAppVerState.RUnlock()
+		sdkdriver.SetAppVer(ver)
+		if cli != nil {
+			cli.SetUserAgent("Mozilla/5.0 115disk/" + ver)
+		}
+		return ver
+	}
+	cachedAppVerState.RUnlock()
+
 	versions, err := cli.GetAppVersion()
 	if err != nil {
 		log.Warnf("获取 115 最新客户端版本失败，回退默认 30.5.1：%v", err)
@@ -387,7 +513,11 @@ func fetchLatestAppVerForClient(cli *sdkdriver.Pan115Client) string {
 		return "30.5.1"
 	}
 	for _, v := range versions {
-		if v.AppName == "android" {
+		if v.AppName == "android" && strings.TrimSpace(v.Version) != "" {
+			cachedAppVerState.Lock()
+			cachedAppVerState.version = v.Version
+			cachedAppVerState.fetchedAt = time.Now()
+			cachedAppVerState.Unlock()
 			sdkdriver.SetAppVer(v.Version)
 			cli.SetUserAgent("Mozilla/5.0 115disk/" + v.Version)
 			log.Infof("已获取 115 Android 最新客户端版本 %s", v.Version)
@@ -445,14 +575,13 @@ func (d *Driver115) getSDKClientForDownload(ctx context.Context) (*sdkdriver.Pan
 func (d *Driver115) getSDKClientWithPriority(ctx context.Context, priority bool) (*sdkdriver.Pan115Client, error) {
 	d.mu.RLock()
 	cli := d.client
-	accountName := d.accountName
 	limiter := d.apiLimiter
 	d.mu.RUnlock()
 
 	if cli == nil {
 		return nil, errors.New("sdk client not initialized")
 	}
-	if err := getOrCreateAccountBudget(accountName).acquire(priority); err != nil {
+	if err := getOrCreateAccountBudget(d.GetQuotaKey()).acquire(priority); err != nil {
 		return nil, err
 	}
 	if limiter != nil {
@@ -2737,6 +2866,103 @@ func (d *Driver115) GetSpaceInfo(ctx context.Context) (*SpaceInfoResponse, error
 	}, nil
 }
 
+func mapNativeVipLevel(user *sdkdriver.UserInfo) (string, int64) {
+	if user == nil {
+		return "普通用户", 0
+	}
+	if user.Forever == 1 {
+		return "永久 VIP", int64(user.Expire)
+	}
+	expire := int64(user.Expire)
+	if int64(user.Privilege.Expire) > expire {
+		expire = int64(user.Privilege.Expire)
+	}
+	if user.IsPrivilege || user.Privilege.State {
+		return "超级 VIP", expire
+	}
+	if user.Vip > 0 {
+		return "VIP", expire
+	}
+	return "普通用户", 0
+}
+
+// GetAccountInfo fetches 115 account profile, VIP status, capacity and active login devices
+// directly via native 115 Cookie endpoints (my.115.com/?ct=ajax&ac=nav and webapi.115.com/files/index_info).
+func (d *Driver115) GetAccountInfo(ctx context.Context) (*AccountInfoResponse, error) {
+	d.mu.RLock()
+	hasClient := d.client != nil
+	cookie := d.cookie
+	d.mu.RUnlock()
+	if !hasClient && strings.TrimSpace(cookie) != "" {
+		d.InitClients(cookie)
+	}
+
+	client, err := d.getSDKClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("sdk client not initialized: %w", err)
+	}
+	userInfo, err := client.GetUser()
+	if err != nil {
+		return nil, fmt.Errorf("get user info failed: %w", err)
+	}
+
+	client, err = d.getSDKClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("sdk client not initialized: %w", err)
+	}
+	infoData, err := client.GetInfo()
+	if err != nil {
+		return nil, fmt.Errorf("get space info failed: %w", err)
+	}
+
+	levelName, expire := mapNativeVipLevel(userInfo)
+	userID := ""
+	if userInfo != nil && userInfo.UserID > 0 {
+		userID = strconv.FormatInt(userInfo.UserID, 10)
+	} else {
+		userID = NormalizeCookieUID(cookie)
+	}
+
+	ssoent := ExtractCookieSSOEnt(cookie)
+	devices := make([]LoginDeviceInfo, 0, len(infoData.LoginDevicesInfo.List))
+	for _, dev := range infoData.LoginDevicesInfo.List {
+		if dev.IsCurrent == 1 && strings.TrimSpace(dev.Ssoent) != "" {
+			ssoent = strings.ToUpper(strings.TrimSpace(dev.Ssoent))
+		}
+		devices = append(devices, LoginDeviceInfo{
+			IsCurrent: dev.IsCurrent,
+			Ssoent:    strings.ToUpper(strings.TrimSpace(dev.Ssoent)),
+			Device:    dev.Device,
+			Name:      dev.Name,
+			IP:        dev.IP,
+			City:      dev.City,
+			Utime:     dev.Utime,
+			IsUnusual: dev.IsUnusual,
+		})
+	}
+
+	d.mu.Lock()
+	if userID != "" {
+		d.userID = userID
+	}
+	if userInfo != nil && userInfo.UserName != "" {
+		d.userName = userInfo.UserName
+	}
+	d.mu.Unlock()
+
+	return &AccountInfoResponse{
+		UserID:       userID,
+		UserName:     userInfo.UserName,
+		Face:         userInfo.Face,
+		LevelName:    levelName,
+		Expire:       expire,
+		TotalSize:    int64(infoData.SpaceInfo.AllTotal.Size),
+		UsedSize:     int64(infoData.SpaceInfo.AllUse.Size),
+		SSOEnt:       ssoent,
+		LoginDevices: devices,
+	}, nil
+}
+
 func (d *Driver115) InitClients(cookie string) {
 	d.mu.Lock()
 	d.cookie = cookie
@@ -2763,19 +2989,30 @@ func (d *Driver115) InitClients(cookie string) {
 
 	cli.Client.SetHeader("Referer", "https://115.com/")
 
-	attachRestyMiddleware(cli, accountName)
+	quotaKey := QuotaKeyForCookie(cookie, accountName)
+	RegisterAccountQuotaAlias(accountName, quotaKey)
+	attachRestyMiddleware(cli, accountName, quotaKey)
 
 	// 成功更换凭据后重置 Android 取链熔断：旧 cookie 造成的失败（失效/风控等）不应继续影响新凭据。
 	d.androidHealth.reset()
 
 	appVer := fetchLatestAppVerForClient(cli)
 
+	normalizedUID := cr.UID
+	if id := sdkdriver.ParseUserIDFromUID(cr.UID); id > 0 {
+		normalizedUID = strconv.FormatInt(id, 10)
+	}
+
 	d.mu.Lock()
 	oldCli := d.client
 	d.client = cli
-	d.userID = cr.UID
+	d.userID = normalizedUID
 	d.appVer = appVer
+	qps := d.qps
 	d.mu.Unlock()
+	if qps > 0 {
+		d.SetQPS(qps)
+	}
 	if oldCli != nil && oldCli != cli {
 		closeSDKClientIdle(oldCli)
 	}

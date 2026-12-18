@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	neturl "net/url"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/dcs"
@@ -412,11 +414,82 @@ func newHTTPConnectDialer(proxyURL *neturl.URL) dcs.DialFunc {
 	}
 }
 
+const (
+	mtprotoRetryMaxAttempts     = 3
+	mtprotoRetryBaseDelay       = 600 * time.Millisecond
+	mtprotoRetryMaxDelay        = 5 * time.Second
+	mtprotoMaxShortFloodWait    = 5 * time.Second
+	joinedChannelsDefaultLimit  = 50
+	joinedChannelsFallbackLimit = 20
+	joinedChannelsMaxPages      = 10
+)
+
+func isMTProtoServer5xx(err error) bool {
+	if err == nil {
+		return false
+	}
+	if rpcErr, ok := tgerr.As(err); ok {
+		return rpcErr.Code >= 500
+	}
+	return false
+}
+
+func newMTProtoRetryMiddleware(maxRetries int, baseDelay time.Duration) telegram.Middleware {
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	if baseDelay <= 0 {
+		baseDelay = mtprotoRetryBaseDelay
+	}
+	return telegram.MiddlewareFunc(func(next tg.Invoker) telegram.InvokeFunc {
+		return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+			var lastErr error
+			delay := baseDelay
+			for attempt := 0; attempt <= maxRetries; attempt++ {
+				err := next.Invoke(ctx, input, output)
+				if err == nil {
+					return nil
+				}
+				lastErr = err
+				if attempt == maxRetries || ctx.Err() != nil {
+					return err
+				}
+
+				var wait time.Duration
+				switch {
+				case isMTProtoServer5xx(err):
+					wait = delay
+					delay = min(delay*2, mtprotoRetryMaxDelay)
+				default:
+					if floodWait, ok := tgerr.AsFloodWait(err); ok && floodWait > 0 && floodWait <= mtprotoMaxShortFloodWait {
+						wait = floodWait
+					} else {
+						return err
+					}
+				}
+
+				log.Printf("[tg/mtproto] transient RPC error (%v), retrying %d/%d after %v", err, attempt+1, maxRetries, wait)
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+			return lastErr
+		}
+	})
+}
+
 func newGotdClient(apiID int, apiHash string, store session.Storage, proxyRaw string, handler telegram.UpdateHandler) (*telegram.Client, error) {
 	opts := telegram.Options{
 		SessionStorage: store,
 		UpdateHandler:  handler,
 		NoUpdates:      handler == nil,
+		Middlewares: []telegram.Middleware{
+			newMTProtoRetryMiddleware(mtprotoRetryMaxAttempts, mtprotoRetryBaseDelay),
+		},
 	}
 	dialFn, err := buildMTProtoDialer(proxyRaw)
 	if err != nil {
@@ -1011,7 +1084,7 @@ func (m *mtprotoManager) SearchGlobal(ctx context.Context, query string, maxPage
 }
 
 func (m *mtprotoManager) ListJoinedChannels(ctx context.Context) ([]joinedChannelInfo, error) {
-	callCtx, cancel := context.WithTimeout(ctx, max(m.timeout, 30*time.Second))
+	callCtx, cancel := context.WithTimeout(ctx, max(m.timeout, 45*time.Second))
 	defer cancel()
 
 	api, err := m.EnsureAPI(callCtx)
@@ -1020,6 +1093,7 @@ func (m *mtprotoManager) ListJoinedChannels(ctx context.Context) ([]joinedChanne
 	}
 	channels, byID, err := fetchJoinedChannels(callCtx, api)
 	if err != nil {
+		log.Printf("[tg/mtproto] ListJoinedChannels failed: %v", err)
 		return nil, err
 	}
 	m.cacheMu.Lock()
@@ -1134,145 +1208,307 @@ func (m *mtprotoManager) resolveTarget(ctx context.Context, api *tg.Client, targ
 	return resolved, nil
 }
 
+func dialogPeerKey(peer tg.PeerClass) string {
+	switch p := peer.(type) {
+	case *tg.PeerChannel:
+		return fmt.Sprintf("ch:%d", p.ChannelID)
+	case *tg.PeerChat:
+		return fmt.Sprintf("chat:%d", p.ChatID)
+	case *tg.PeerUser:
+		return fmt.Sprintf("user:%d", p.UserID)
+	default:
+		return ""
+	}
+}
+
+func extractMessagePeerDate(mc tg.MessageClass) (peerKey string, msgID int, date int, ok bool) {
+	switch msg := mc.(type) {
+	case *tg.Message:
+		return dialogPeerKey(msg.PeerID), msg.ID, msg.Date, true
+	case *tg.MessageService:
+		return dialogPeerKey(msg.PeerID), msg.ID, msg.Date, true
+	default:
+		return "", 0, 0, false
+	}
+}
+
+func inputPeerForDialog(peer tg.PeerClass, chatMap map[int64]tg.ChatClass, userMap map[int64]*tg.User) (tg.InputPeerClass, bool) {
+	switch p := peer.(type) {
+	case *tg.PeerChannel:
+		if c, ok := chatMap[p.ChannelID].(*tg.Channel); ok {
+			return &tg.InputPeerChannel{ChannelID: c.ID, AccessHash: c.AccessHash}, true
+		}
+	case *tg.PeerChat:
+		return &tg.InputPeerChat{ChatID: p.ChatID}, true
+	case *tg.PeerUser:
+		if u, ok := userMap[p.UserID]; ok {
+			return &tg.InputPeerUser{UserID: u.ID, AccessHash: u.AccessHash}, true
+		}
+	}
+	return nil, false
+}
+
+func fetchDialogsPageWithFallback(
+	ctx context.Context,
+	api *tg.Client,
+	folderID int,
+	offsetDate int,
+	offsetID int,
+	offsetPeer tg.InputPeerClass,
+	limit int,
+	allowExcludePinnedFallback bool,
+) (tg.MessagesDialogsClass, int, error) {
+	if limit <= 0 {
+		limit = joinedChannelsDefaultLimit
+	}
+	call := func(reqLimit int, excludePinned bool) (tg.MessagesDialogsClass, error) {
+		req := &tg.MessagesGetDialogsRequest{
+			ExcludePinned: excludePinned,
+			OffsetDate:    offsetDate,
+			OffsetID:      offsetID,
+			OffsetPeer:    offsetPeer,
+			Limit:         reqLimit,
+		}
+		req.SetFolderID(folderID)
+		return api.MessagesGetDialogs(ctx, req)
+	}
+
+	res, err := call(limit, false)
+	if err == nil {
+		return res, limit, nil
+	}
+	if !isMTProtoServer5xx(err) || ctx.Err() != nil {
+		return nil, limit, err
+	}
+
+	if limit > joinedChannelsFallbackLimit {
+		log.Printf("[tg/mtproto] MessagesGetDialogs folder=%d limit=%d failed with 5xx (%v), degrading limit to %d", folderID, limit, err, joinedChannelsFallbackLimit)
+		if res2, err2 := call(joinedChannelsFallbackLimit, false); err2 == nil {
+			return res2, joinedChannelsFallbackLimit, nil
+		} else {
+			err = err2
+			if !isMTProtoServer5xx(err) || ctx.Err() != nil {
+				return nil, joinedChannelsFallbackLimit, err
+			}
+		}
+	}
+
+	if allowExcludePinnedFallback {
+		log.Printf("[tg/mtproto] MessagesGetDialogs folder=%d still 5xx (%v), retrying with exclude_pinned=true limit=%d", folderID, err, joinedChannelsFallbackLimit)
+		if res3, err3 := call(joinedChannelsFallbackLimit, true); err3 == nil {
+			return res3, joinedChannelsFallbackLimit, nil
+		} else {
+			err = err3
+		}
+	}
+
+	return nil, joinedChannelsFallbackLimit, err
+}
+
 func fetchJoinedChannels(ctx context.Context, api *tg.Client) ([]joinedChannelInfo, map[int64]resolvedPeer, error) {
 	byID := make(map[int64]resolvedPeer)
 	seen := make(map[int64]struct{})
 	out := make([]joinedChannelInfo, 0, 32)
 
-	var offsetDate int
-	var offsetID int
-	var offsetPeer tg.InputPeerClass = &tg.InputPeerEmpty{}
+	// Query both main dialog list (folder 0) and archived dialogs (folder 1).
+	folders := []int{0, 1}
+	for _, folderID := range folders {
+		var offsetDate int
+		var offsetID int
+		var offsetPeer tg.InputPeerClass = &tg.InputPeerEmpty{}
+		var prevCursorKey string
+		pageLimit := joinedChannelsDefaultLimit
+		fetchedInFolder := 0
 
-	for page := 0; page < 5; page++ {
-		res, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
-			OffsetDate: offsetDate,
-			OffsetID:   offsetID,
-			OffsetPeer: offsetPeer,
-			Limit:      100,
-		})
-		if err != nil {
-			return nil, nil, err
-		}
+		for page := 0; page < joinedChannelsMaxPages; page++ {
+			res, usedLimit, err := fetchDialogsPageWithFallback(
+				ctx,
+				api,
+				folderID,
+				offsetDate,
+				offsetID,
+				offsetPeer,
+				pageLimit,
+				page == 0,
+			)
+			if err != nil {
+				if folderID > 0 || len(out) > 0 {
+					log.Printf("[tg/mtproto] fetchJoinedChannels partial stop at folder=%d page=%d (collected=%d): %v", folderID, page, len(out), err)
+					break
+				}
+				return nil, nil, err
+			}
+			if usedLimit < pageLimit {
+				pageLimit = usedLimit
+			}
 
-		var dialogs []tg.DialogClass
-		var chats []tg.ChatClass
-		var messages []tg.MessageClass
-		switch v := res.(type) {
-		case *tg.MessagesDialogs:
-			dialogs, chats, messages = v.Dialogs, v.Chats, v.Messages
-		case *tg.MessagesDialogsSlice:
-			dialogs, chats, messages = v.Dialogs, v.Chats, v.Messages
-		default:
-			return out, byID, nil
-		}
+			var dialogs []tg.DialogClass
+			var chats []tg.ChatClass
+			var users []tg.UserClass
+			var messages []tg.MessageClass
+			var isFullDialogs bool
+			var totalCount int
+			switch v := res.(type) {
+			case *tg.MessagesDialogs:
+				dialogs, chats, users, messages = v.Dialogs, v.Chats, v.Users, v.Messages
+				isFullDialogs = true
+			case *tg.MessagesDialogsSlice:
+				dialogs, chats, users, messages = v.Dialogs, v.Chats, v.Users, v.Messages
+				totalCount = v.Count
+			default:
+				dialogs = nil
+			}
+			if len(dialogs) == 0 {
+				break
+			}
+			fetchedInFolder += len(dialogs)
 
-		chatMap := make(map[int64]tg.ChatClass, len(chats))
-		for _, c := range chats {
-			switch ch := c.(type) {
-			case *tg.Channel:
-				chatMap[ch.ID] = ch
-			case *tg.Chat:
-				chatMap[ch.ID] = ch
+			chatMap := make(map[int64]tg.ChatClass, len(chats))
+			for _, c := range chats {
+				switch ch := c.(type) {
+				case *tg.Channel:
+					chatMap[ch.ID] = ch
+				case *tg.Chat:
+					chatMap[ch.ID] = ch
+				}
 			}
-		}
-		msgDate := make(map[int]int, len(messages))
-		for _, mc := range messages {
-			if msg, ok := mc.(*tg.Message); ok {
-				msgDate[msg.ID] = msg.Date
+			userMap := make(map[int64]*tg.User, len(users))
+			for _, u := range users {
+				if usr, ok := u.(*tg.User); ok {
+					userMap[usr.ID] = usr
+				}
 			}
-		}
 
-		for _, dc := range dialogs {
-			d, ok := dc.(*tg.Dialog)
-			if !ok {
-				continue
+			// Key message timestamps by (peer, msgID) so colliding channel message IDs never overwrite each other.
+			msgDateByPeer := make(map[string]int, len(messages))
+			msgDateByID := make(map[int]int, len(messages))
+			for _, mc := range messages {
+				pk, mid, dt, ok := extractMessagePeerDate(mc)
+				if !ok || dt <= 0 {
+					continue
+				}
+				if pk != "" {
+					msgDateByPeer[pk+":"+strconv.Itoa(mid)] = dt
+				}
+				if _, exists := msgDateByID[mid]; !exists {
+					msgDateByID[mid] = dt
+				}
 			}
-			switch peer := d.Peer.(type) {
-			case *tg.PeerChannel:
-				c, exists := chatMap[peer.ChannelID]
-				if !exists {
-					continue
-				}
-				ch, ok := c.(*tg.Channel)
-				if !ok || ch.Left {
-					continue
-				}
-				if _, dup := seen[ch.ID]; dup {
-					continue
-				}
-				seen[ch.ID] = struct{}{}
-				rp := resolvedPeer{
-					peer:       &tg.InputPeerChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash},
-					channelID:  ch.ID,
-					accessHash: ch.AccessHash,
-					pts:        d.Pts,
-					username:   ch.Username,
-					title:      ch.Title,
-				}
-				byID[ch.ID] = rp
-				idStr := fmt.Sprintf("-100%d", ch.ID)
-				target := idStr
-				if ch.Username != "" {
-					target = ch.Username
-				}
-				out = append(out, joinedChannelInfo{
-					ID:        idStr,
-					Title:     ch.Title,
-					Username:  ch.Username,
-					Target:    target,
-					Private:   ch.Username == "",
-					Broadcast: ch.Broadcast,
-				})
-			case *tg.PeerChat:
-				c, exists := chatMap[peer.ChatID]
-				if !exists {
-					continue
-				}
-				cg, ok := c.(*tg.Chat)
-				if !ok || cg.Left || cg.Deactivated {
-					continue
-				}
-				if _, dup := seen[cg.ID]; dup {
-					continue
-				}
-				seen[cg.ID] = struct{}{}
-				rp := resolvedPeer{
-					peer:      &tg.InputPeerChat{ChatID: cg.ID},
-					channelID: cg.ID,
-					title:     cg.Title,
-				}
-				byID[cg.ID] = rp
-				idStr := fmt.Sprintf("-%d", cg.ID)
-				out = append(out, joinedChannelInfo{
-					ID:        idStr,
-					Title:     cg.Title,
-					Target:    idStr,
-					Private:   true,
-					Broadcast: false,
-				})
-			}
-		}
 
-		if len(dialogs) < 100 {
-			break
-		}
-		lastDialog, ok := dialogs[len(dialogs)-1].(*tg.Dialog)
-		if !ok {
-			break
-		}
-		offsetID = lastDialog.TopMessage
-		offsetDate = msgDate[lastDialog.TopMessage]
-		switch p := lastDialog.Peer.(type) {
-		case *tg.PeerChannel:
-			if c, ok := chatMap[p.ChannelID].(*tg.Channel); ok {
-				offsetPeer = &tg.InputPeerChannel{ChannelID: c.ID, AccessHash: c.AccessHash}
-			} else {
-				return out, byID, nil
+			for _, dc := range dialogs {
+				d, ok := dc.(*tg.Dialog)
+				if !ok {
+					continue
+				}
+				switch peer := d.Peer.(type) {
+				case *tg.PeerChannel:
+					c, exists := chatMap[peer.ChannelID]
+					if !exists {
+						continue
+					}
+					ch, ok := c.(*tg.Channel)
+					if !ok || ch.Left {
+						continue
+					}
+					if _, dup := seen[ch.ID]; dup {
+						continue
+					}
+					seen[ch.ID] = struct{}{}
+					rp := resolvedPeer{
+						peer:       &tg.InputPeerChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash},
+						channelID:  ch.ID,
+						accessHash: ch.AccessHash,
+						pts:        d.Pts,
+						username:   ch.Username,
+						title:      ch.Title,
+					}
+					byID[ch.ID] = rp
+					idStr := fmt.Sprintf("-100%d", ch.ID)
+					target := idStr
+					if ch.Username != "" {
+						target = ch.Username
+					}
+					out = append(out, joinedChannelInfo{
+						ID:        idStr,
+						Title:     ch.Title,
+						Username:  ch.Username,
+						Target:    target,
+						Private:   ch.Username == "",
+						Broadcast: ch.Broadcast,
+					})
+				case *tg.PeerChat:
+					c, exists := chatMap[peer.ChatID]
+					if !exists {
+						continue
+					}
+					cg, ok := c.(*tg.Chat)
+					if !ok || cg.Left || cg.Deactivated {
+						continue
+					}
+					if _, dup := seen[cg.ID]; dup {
+						continue
+					}
+					seen[cg.ID] = struct{}{}
+					rp := resolvedPeer{
+						peer:      &tg.InputPeerChat{ChatID: cg.ID},
+						channelID: cg.ID,
+						title:     cg.Title,
+					}
+					byID[cg.ID] = rp
+					idStr := fmt.Sprintf("-%d", cg.ID)
+					out = append(out, joinedChannelInfo{
+						ID:        idStr,
+						Title:     cg.Title,
+						Target:    idStr,
+						Private:   true,
+						Broadcast: false,
+					})
+				}
 			}
-		case *tg.PeerChat:
-			offsetPeer = &tg.InputPeerChat{ChatID: p.ChatID}
-		default:
-			return out, byID, nil
+
+			if isFullDialogs || len(dialogs) < usedLimit || (totalCount > 0 && fetchedInFolder >= totalCount) {
+				break
+			}
+
+			// Walk backwards to find the last non-pinned dialog with a valid pagination cursor.
+			var nextPeer tg.InputPeerClass
+			var nextPeerKey string
+			var nextID int
+			var nextDate int
+			for idx := len(dialogs) - 1; idx >= 0; idx-- {
+				d, ok := dialogs[idx].(*tg.Dialog)
+				if !ok || d.Pinned {
+					continue
+				}
+				ip, ok := inputPeerForDialog(d.Peer, chatMap, userMap)
+				if !ok {
+					continue
+				}
+				pk := dialogPeerKey(d.Peer)
+				dt := msgDateByPeer[pk+":"+strconv.Itoa(d.TopMessage)]
+				if dt == 0 {
+					dt = msgDateByID[d.TopMessage]
+				}
+				if dt <= 0 {
+					continue
+				}
+				nextPeer = ip
+				nextPeerKey = pk
+				nextID = d.TopMessage
+				nextDate = dt
+				break
+			}
+			if nextPeer == nil || nextDate <= 0 {
+				break
+			}
+			cursorKey := fmt.Sprintf("%s:%d:%d", nextPeerKey, nextID, nextDate)
+			if cursorKey == prevCursorKey {
+				break
+			}
+			prevCursorKey = cursorKey
+			offsetPeer = nextPeer
+			offsetID = nextID
+			offsetDate = nextDate
 		}
 	}
 	return out, byID, nil

@@ -387,6 +387,18 @@ func (s *SubscriptionStore) UpsertCandidate(db *gorm.DB, c *ResourceCandidate) (
 	if c.DoubanID == "" && existing.DoubanID != "" {
 		c.DoubanID = existing.DoubanID
 	}
+	// Preserve previously unlocked share/offline links when a subsequent search omits DownloadURL.
+	if c.DownloadURL == "" && existing.DownloadURL != "" {
+		c.DownloadURL = existing.DownloadURL
+		if c.ReceiveCode == "" {
+			c.ReceiveCode = existing.ReceiveCode
+		}
+		if c.ED2K == "" {
+			c.ED2K = existing.ED2K
+		}
+		c.RequiresUnlock = false
+		c.UnlockCost = 0
+	}
 	if c.LastSeenAt.IsZero() {
 		c.LastSeenAt = time.Now().UTC()
 	}

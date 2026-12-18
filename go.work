@@ -5,11 +5,16 @@ use (
 	./downloaders/qbittorrent
 	./downloaders/transmission
 	./drivers/115
+	./drivers/123pan
+	./drivers/alipan
+	./drivers/cloud189
+	./drivers/guangyapan
 	./drivers/openlist
 	./drivers/webdav
 	./pkg/ptadapter
 	./pkg/vfsplugin
 	./sources/anime
+	./sources/dian115
 	./sources/pansou
 	./sources/pt
 	./sources/tg

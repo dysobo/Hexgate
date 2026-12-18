@@ -6,12 +6,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
-	"github.com/Qoo-330ml/Hexgate/internal/hexpoolserver"
 	"github.com/Qoo-330ml/Hexgate/internal/vfs"
 	"github.com/Qoo-330ml/Hexgate/pkg/hexpoolproto"
 )
@@ -31,24 +31,59 @@ func TestInferVideoMetaFromPath(t *testing.T) {
 	}
 }
 
-func TestLiveDirScanAndPublishPaths(t *testing.T) {
-	gw, err := hexpoolserver.NewServer(hexpoolserver.Options{
-		DBPath:     ":memory:",
-		AdminToken: "adm",
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
+func TestResolveStrmShareScopesIncludesDisabledAndSkipsNon115(t *testing.T) {
+	cfg := &gcfg.Config{
+		Cookies: gcfg.CookiesConfig{
+			MainCookies: []gcfg.CookieEntry{
+				{Name: "115主号", Enabled: true, Cookie: "UID=1; CID=2; SEID=3"},
+				{Name: "115副号", Enabled: true, Cookie: "UID=4; CID=5; SEID=6"},
+			},
+		},
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{ID: "alist-1", Name: "OpenList-A", Type: "openlist", Enabled: true},
+				{ID: "dav-1", Name: "WebDAV-Disabled", Type: "webdav", Enabled: false},
+			},
+		},
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "默认主号电影", Enabled: true, Path: "video/电影", DriverName: ""},
+				{Name: "暂停的115剧集", Enabled: false, Path: "/video/剧集", DriverName: "cookie:1"},
+				{Name: "OpenList任务", Enabled: true, Path: "/openlist/movies", DriverName: "OpenList-A"},
+				{Name: "WebDAV前缀任务", Enabled: true, Path: "/dav/movies", DriverName: "storage:alist-1"},
+				{Name: "已禁用WebDAV插件", Enabled: true, Path: "/dav/old", DriverName: "WebDAV-Disabled"},
+				{Name: "空路径任务", Enabled: true, Path: "   ", DriverName: "115主号"},
+			},
+		},
 	}
-	defer gw.Close()
-	ts := httptest.NewServer(gw.Handler())
-	defer ts.Close()
 
-	cli := NewGatewayClient(ts.URL, "", nil)
+	scopes := ResolveStrmShareScopes(cfg)
+	if len(scopes) != 2 {
+		t.Fatalf("expected 2 115 STRM scopes (enabled + disabled), got %d: %+v", len(scopes), scopes)
+	}
+	if scopes[0].Path != "/video/电影" || scopes[0].DriverName != "115主号" || !scopes[0].TaskEnabled {
+		t.Fatalf("unexpected scope[0]: %+v", scopes[0])
+	}
+	if scopes[1].Path != "/video/剧集" || scopes[1].DriverName != "115副号" || scopes[1].TaskEnabled {
+		t.Fatalf("unexpected scope[1]: %+v", scopes[1])
+	}
+
+	collapsed := collapseNestedPaths([]string{"/video/电影/4K", "/video/电影", "/video/剧集", "/video/电影/"})
+	if len(collapsed) != 2 || collapsed[0] != "/video/剧集" || collapsed[1] != "/video/电影" {
+		t.Fatalf("unexpected collapsed paths: %+v", collapsed)
+	}
+}
+
+func TestLiveStrmScopeScanMultiAccountAndDisabledTasks(t *testing.T) {
+	gw := newFakeHexPoolGateway(t)
+	gwURL := gw.URL()
+
+	cli := NewGatewayClient(gwURL, "", nil)
 	applyResp, err := cli.ApplyNode(context.Background(), hexpoolproto.ApplyNodeRequest{NodeName: "NAS-A"})
 	if err != nil {
 		t.Fatalf("ApplyNode: %v", err)
 	}
-	approveReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/hexpool/admin/api/nodes/"+applyResp.NodeID+"/approve", nil)
+	approveReq, _ := http.NewRequest(http.MethodPost, gwURL+"/hexpool/admin/api/nodes/"+applyResp.NodeID+"/approve", nil)
 	approveReq.Header.Set("X-Admin-Token", "adm")
 	approveResp, err := http.DefaultClient.Do(approveReq)
 	if err != nil || approveResp.StatusCode != http.StatusOK {
@@ -71,28 +106,46 @@ func TestLiveDirScanAndPublishPaths(t *testing.T) {
 	sha2Bytes := sha1.Sum([]byte("video-content-2"))
 	sha2Hex := strings.ToUpper(hex.EncodeToString(sha2Bytes[:]))
 
-	drv := newFakeRapidDriver("")
-	drv.dirs["/video/每日更新"] = &vfs.File{ID: "cid_root", Name: "每日更新", IsDirFlag: 1}
-	drv.dirs["/video/每日更新/孤单电影.2025.1080p.mkv"] = &vfs.File{
-		ID: "f_single", Name: "孤单电影.2025.1080p.mkv", Size: 2048, PickCode: "pc_single", Sha1: sha2Hex,
-	}
-	drv.children["cid_root"] = []vfs.File{
+	drvMain := newFakeRapidDriver("")
+	drvMain.dirs["/video/每日更新"] = &vfs.File{ID: "cid_root", Name: "每日更新", IsDirFlag: 1}
+	drvMain.children["cid_root"] = []vfs.File{
 		{ID: "cid_sub", Name: "好剧", IsDirFlag: 1},
 		{ID: "f_nfo", Name: "readme.txt", Size: 100, PickCode: "pc_txt", Sha1: sha1Hex},
 	}
-	drv.children["cid_sub"] = []vfs.File{
+	drvMain.children["cid_sub"] = []vfs.File{
 		{ID: "f_ep1", Name: "好剧.S01E01.2026.2160p.WEB-DL.HEVC.mkv", Size: 4096, PickCode: "pc_ep1", Sha1: sha1Hex},
 	}
 
+	drvBackup := newFakeRapidDriver("")
+	drvBackup.dirs["/backup/归档电影"] = &vfs.File{ID: "cid_bak", Name: "归档电影", IsDirFlag: 1}
+	drvBackup.children["cid_bak"] = []vfs.File{
+		{ID: "f_mov", Name: "孤单电影.2025.1080p.mkv", Size: 2048, PickCode: "pc_single", Sha1: sha2Hex},
+	}
+
 	cfg := &gcfg.Config{
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{ID: "dav-1", Name: "WebDAV盘", Type: "webdav", Enabled: true},
+			},
+		},
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "每日更新", Enabled: true, Path: "video/每日更新", DriverName: "115主号"},
+				// Nested child path under same driver should be collapsed and not double-scanned.
+				{Name: "嵌套子目录", Enabled: true, Path: "/video/每日更新/好剧", DriverName: "115主号"},
+				// Disabled 115 STRM task must STILL be included in sharing scope.
+				{Name: "已暂停归档", Enabled: false, Path: "/backup/归档电影", DriverName: "115副号"},
+				// Non-115 STRM task must be skipped.
+				{Name: "WebDAV影视", Enabled: true, Path: "/dav/video", DriverName: "WebDAV盘"},
+			},
+		},
 		HexPool: gcfg.HexPoolConfig{
 			Enabled:       true,
-			PoolURL:       ts.URL,
+			PoolURL:       gwURL,
 			NodeID:        applyResp.NodeID,
 			NodeToken:     statusResp.NodeToken,
-			PublishDriver: "Qoo 微信小程序",
-			PublishMode:   "dirs",
-			PublishDirs:   []string{"video/每日更新"},
+			PublishMode:   "manual", // legacy user setting must be ignored
+			PublishDirs:   []string{"/should/be/ignored"},
 			AssistEnabled: true,
 		},
 	}
@@ -101,64 +154,54 @@ func TestLiveDirScanAndPublishPaths(t *testing.T) {
 		Store:        store,
 		ConfigLoader: func() *gcfg.Config { return cfg },
 		DriverProvider: func(name string) (RapidDriver, string, error) {
-			return drv, "Qoo 微信小程序", nil
+			switch name {
+			case "115副号":
+				return drvBackup, "115副号", nil
+			default:
+				return drvMain, "115主号", nil
+			}
 		},
 	})
 
-	// 1. Live recursive dir scan in dirs mode uses BackgroundPriority, ignores readme.txt, uploads S01E01 video
 	sum, err := mgr.SyncPublished(context.Background())
 	if err != nil {
-		t.Fatalf("SyncPublished dirs mode: %v", err)
+		t.Fatalf("SyncPublished STRM scope: %v", err)
 	}
-	if sum.Scanned != 1 || sum.Upserted != 1 {
-		t.Fatalf("expected 1 video scanned & upserted, got %+v", sum)
+	if sum.Scanned != 2 || sum.LocalEnabled != 2 || sum.Upserted != 2 {
+		t.Fatalf("expected 2 videos scanned & upserted across both 115 accounts, got %+v", sum)
 	}
-	if !drv.bgPrioritySeen {
-		t.Fatalf("expected dir scan to run with BackgroundPriority")
+	if !drvMain.bgPrioritySeen || !drvBackup.bgPrioritySeen {
+		t.Fatalf("expected scans to run with BackgroundPriority")
 	}
-
-	items, total, err := store.HexPool.ListPublished(store.DB, "", false, 1, 10)
-	if err != nil || total != 1 || len(items) != 1 {
-		t.Fatalf("ListPublished: err=%v total=%d", err, total)
-	}
-	if items[0].PickCode != "pc_ep1" || items[0].Season != 1 || items[0].Episode != 1 || items[0].Quality != "2160P" {
-		t.Fatalf("unexpected local allowlist entry: %+v", items[0])
+	if drvMain.getByPathFreshCalls != 1 {
+		t.Fatalf("expected nested STRM path collapsed to 1 root lookup, got %d", drvMain.getByPathFreshCalls)
 	}
 
-	// 2. Direct single-file PublishPaths (from FileManager button)
-	sum2, err := mgr.PublishPaths(context.Background(), "Qoo 微信小程序", []string{"/video/每日更新/孤单电影.2025.1080p.mkv"})
-	if err != nil {
-		t.Fatalf("PublishPaths single file: %v", err)
+	st := mgr.Status()
+	if len(st.ShareScopes) != 3 {
+		t.Fatalf("expected 3 115 STRM share scopes reported in status, got %+v", st.ShareScopes)
 	}
-	if sum2.Scanned != 1 || sum2.LocalEnabled != 2 || sum2.Upserted != 2 {
-		t.Fatalf("unexpected PublishPaths summary: %+v", sum2)
+	if st.AutoSyncIntervalMin != 360 {
+		t.Fatalf("expected default auto_sync_interval_min=360, got %d", st.AutoSyncIntervalMin)
 	}
 
-	gwCli := NewGatewayClient(ts.URL, statusResp.NodeToken, nil)
+	gwCli := NewGatewayClient(gwURL, statusResp.NodeToken, nil)
 	resList, err := gwCli.BrowseResources(context.Background(), BrowseQuery{Page: 1, PageSize: 20})
 	if err != nil || resList.Total != 2 {
 		t.Fatalf("gateway BrowseResources: err=%v total=%d", err, resList.Total)
 	}
 }
 
-func TestDirSyncReconcileMoveDeleteAndManualProtection(t *testing.T) {
-	gw, err := hexpoolserver.NewServer(hexpoolserver.Options{
-		DBPath:     ":memory:",
-		AdminToken: "adm",
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	defer gw.Close()
-	ts := httptest.NewServer(gw.Handler())
-	defer ts.Close()
+func TestStrmSyncReconcilePrunesLegacyManualAndRemovedDrivers(t *testing.T) {
+	gw := newFakeHexPoolGateway(t)
+	gwURL := gw.URL()
 
-	cli := NewGatewayClient(ts.URL, "", nil)
+	cli := NewGatewayClient(gwURL, "", nil)
 	applyResp, err := cli.ApplyNode(context.Background(), hexpoolproto.ApplyNodeRequest{NodeName: "NAS-Reconcile"})
 	if err != nil {
 		t.Fatalf("ApplyNode: %v", err)
 	}
-	approveReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/hexpool/admin/api/nodes/"+applyResp.NodeID+"/approve", nil)
+	approveReq, _ := http.NewRequest(http.MethodPost, gwURL+"/hexpool/admin/api/nodes/"+applyResp.NodeID+"/approve", nil)
 	approveReq.Header.Set("X-Admin-Token", "adm")
 	approveResp, err := http.DefaultClient.Do(approveReq)
 	if err != nil || approveResp.StatusCode != http.StatusOK {
@@ -171,44 +214,66 @@ func TestDirSyncReconcileMoveDeleteAndManualProtection(t *testing.T) {
 		ApplySecret: applyResp.ApplySecret,
 	})
 	if err != nil || statusResp.NodeToken == "" {
-		t.Fatalf("CheckApplyStatus failed: %v", err)
+		t.Fatalf("CheckApplyStatus failed: %v %+v", err, statusResp)
 	}
 
 	store := openTestHexgateStore(t)
 
-	// Use deterministic valid 40-hex SHA1 sums
 	h1 := sha1.Sum([]byte("file-keep-moved"))
 	shaKeep := strings.ToUpper(hex.EncodeToString(h1[:]))
 	h2 := sha1.Sum([]byte("file-will-delete"))
 	shaDelete := strings.ToUpper(hex.EncodeToString(h2[:]))
-	h3 := sha1.Sum([]byte("file-manual-pin"))
-	shaManual := strings.ToUpper(hex.EncodeToString(h3[:]))
+	h3 := sha1.Sum([]byte("file-legacy-manual"))
+	shaLegacyManual := strings.ToUpper(hex.EncodeToString(h3[:]))
+	h4 := sha1.Sum([]byte("file-removed-account"))
+	shaRemovedAcc := strings.ToUpper(hex.EncodeToString(h4[:]))
+
+	// Pre-seed legacy manual share and a share from another 115 account that no longer has STRM tasks.
+	now := time.Now().UTC()
+	_ = store.HexPool.UpsertPublished(store.DB, &database.HexPoolPublishedFile{
+		DriverName:    "Qoo 微信小程序",
+		SHA1:          shaLegacyManual,
+		FileSize:      3000,
+		FileName:      "LegacyManual.2025.1080p.mkv",
+		FilePath:      "/video/手动单选/LegacyManual.2025.1080p.mkv",
+		PickCode:      "pc_manual",
+		PublishOrigin: "manual",
+		PublishedAt:   now,
+		Enabled:       true,
+	})
+	_ = store.HexPool.UpsertPublished(store.DB, &database.HexPoolPublishedFile{
+		DriverName:    "旧115账号",
+		SHA1:          shaRemovedAcc,
+		FileSize:      6000,
+		FileName:      "RemovedAccount.2025.1080p.mkv",
+		FilePath:      "/old/RemovedAccount.2025.1080p.mkv",
+		PickCode:      "pc_old_acc",
+		PublishOrigin: "strm",
+		PublishedAt:   now,
+		Enabled:       true,
+	})
 
 	drv := newFakeRapidDriver("")
 	drv.dirs["/video/共享"] = &vfs.File{ID: "cid_share", Name: "共享", IsDirFlag: 1}
-	drv.dirs["/video/手动单选/Pinned.2025.1080p.mkv"] = &vfs.File{
-		ID: "f_manual", Name: "Pinned.2025.1080p.mkv", Size: 3000, PickCode: "pc_manual", Sha1: shaManual,
-	}
 	drv.children["cid_share"] = []vfs.File{
 		{ID: "f_keep", Name: "OldName.2024.1080p.mkv", Size: 4000, PickCode: "pc_keep", Sha1: shaKeep},
 		{ID: "f_del", Name: "ToDelete.2024.1080p.mkv", Size: 5000, PickCode: "pc_del", Sha1: shaDelete},
 	}
 
 	cfg := &gcfg.Config{
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "主库 STRM", Enabled: true, Path: "/video/共享", DriverName: "Qoo 微信小程序"},
+			},
+		},
 		HexPool: gcfg.HexPoolConfig{
 			Enabled:             true,
-			PoolURL:             ts.URL,
+			PoolURL:             gwURL,
 			NodeID:              applyResp.NodeID,
 			NodeToken:           statusResp.NodeToken,
-			PublishDriver:       "Qoo 微信小程序",
-			PublishMode:         "dirs",
-			PublishDirs:         []string{"/video/共享"},
 			AutoSyncIntervalMin: 360,
 			AssistEnabled:       true,
 		},
-	}
-	if cfg.HexPool.EffectiveAutoSyncIntervalMin() != 360 {
-		t.Fatalf("expected effective interval 360")
 	}
 
 	mgr := NewManager(ManagerOptions{
@@ -219,22 +284,22 @@ func TestDirSyncReconcileMoveDeleteAndManualProtection(t *testing.T) {
 		},
 	})
 
-	// Initial dirs sync -> 2 files published with origin="dirs"
+	// 1. Initial sync publishes 2 STRM files AND prunes both legacy manual row & removed-account row!
 	sum1, err := mgr.SyncPublished(context.Background())
 	if err != nil {
 		t.Fatalf("initial SyncPublished: %v", err)
 	}
-	if sum1.Scanned != 2 || sum1.Pruned != 0 || sum1.Upserted != 2 {
+	if sum1.Scanned != 2 || sum1.Pruned != 2 || sum1.LocalEnabled != 2 || sum1.Upserted != 2 {
 		t.Fatalf("unexpected sum1: %+v", sum1)
 	}
-
-	// Manually publish a pinned file outside /video/共享
-	sumMan, err := mgr.PublishPaths(context.Background(), "Qoo 微信小程序", []string{"/video/手动单选/Pinned.2025.1080p.mkv"})
-	if err != nil || sumMan.LocalEnabled != 3 {
-		t.Fatalf("PublishPaths manual: err=%v sum=%+v", err, sumMan)
+	if ok, _ := store.HexPool.HasEnabledSHA1(store.DB, shaLegacyManual); ok {
+		t.Fatalf("expected legacy manual share outside STRM scope to be pruned")
+	}
+	if ok, _ := store.HexPool.HasEnabledSHA1(store.DB, shaRemovedAcc); ok {
+		t.Fatalf("expected removed 115 account share to be pruned")
 	}
 
-	// Simulate: f_keep moved into subfolder & renamed (same pick_code + sha1); f_del deleted from 115!
+	// 2. Simulate: f_keep moved into subfolder & renamed; f_del deleted from 115!
 	drv.children["cid_share"] = []vfs.File{
 		{ID: "cid_moved", Name: "子目录", IsDirFlag: 1},
 	}
@@ -242,46 +307,33 @@ func TestDirSyncReconcileMoveDeleteAndManualProtection(t *testing.T) {
 		{ID: "f_keep", Name: "NewName.2024.2160p.mkv", Size: 4000, PickCode: "pc_keep", Sha1: shaKeep},
 	}
 
-	// Rescan -> should update f_keep's path/name, prune f_del locally & on gateway, and KEEP manual pin!
 	sum2, err := mgr.SyncPublished(context.Background())
 	if err != nil {
 		t.Fatalf("reconcile SyncPublished: %v", err)
 	}
-	if sum2.Scanned != 1 || sum2.Pruned != 1 || sum2.RemovedFromGateway != 1 || sum2.LocalEnabled != 2 {
+	if sum2.Scanned != 1 || sum2.Pruned != 1 || sum2.RemovedFromGateway != 1 || sum2.LocalEnabled != 1 {
 		t.Fatalf("unexpected reconcile sum2: %+v", sum2)
 	}
 
-	// Verify local allowlist state
-	if ok, err := store.HexPool.HasEnabledSHA1(store.DB, shaKeep); err != nil || !ok {
-		t.Fatalf("expected moved file to remain enabled, ok=%v err=%v", ok, err)
-	}
-	if ok, err := store.HexPool.HasEnabledSHA1(store.DB, shaDelete); err != nil || ok {
-		t.Fatalf("expected deleted file to be disabled locally, ok=%v err=%v", ok, err)
-	}
-	if ok, err := store.HexPool.HasEnabledSHA1(store.DB, shaManual); err != nil || !ok {
-		t.Fatalf("expected manually pinned file to survive dirs reconcile, ok=%v err=%v", ok, err)
-	}
 	movedRec, err := store.HexPool.FindEnabledBySHA1(store.DB, shaKeep)
 	if err != nil || movedRec.FileName != "NewName.2024.2160p.mkv" || movedRec.FilePath != "/video/共享/子目录/NewName.2024.2160p.mkv" {
 		t.Fatalf("expected moved file metadata refreshed, got %+v err=%v", movedRec, err)
 	}
 
-	// Verify gateway index only contains shaKeep and shaManual (orphan shaDelete removed!)
-	gwCli := NewGatewayClient(ts.URL, statusResp.NodeToken, nil)
-	resList, err := gwCli.BrowseResources(context.Background(), BrowseQuery{Page: 1, PageSize: 20})
-	if err != nil || resList.Total != 2 {
-		t.Fatalf("expected 2 resources remaining on gateway after reconcile, got err=%v total=%d", err, resList.Total)
+	// 3. Removing all STRM tasks clears remaining shared files locally and on gateway.
+	cfg.Strm.Tasks = nil
+	sum3, err := mgr.SyncPublished(context.Background())
+	if err != nil {
+		t.Fatalf("empty STRM tasks SyncPublished: %v", err)
 	}
-	for _, item := range resList.Items {
-		if item.SHA1 == shaDelete {
-			t.Fatalf("deleted sha1 %s should have been pruned from gateway index", shaDelete)
-		}
+	if sum3.Pruned != 1 || sum3.RemovedFromGateway != 1 || sum3.LocalEnabled != 0 {
+		t.Fatalf("expected remaining shared file pruned when STRM tasks removed, got %+v", sum3)
 	}
 
-	// Verify status snapshot reflects last sync summary & auto-sync config
-	st := mgr.Status()
-	if st.AutoSyncIntervalMin != 360 || st.LastSyncAt == nil || st.LastSyncSummary == nil || st.LastSyncSummary.Pruned != 1 {
-		t.Fatalf("unexpected status snapshot after sync: %+v", st)
+	gwCli := NewGatewayClient(gwURL, statusResp.NodeToken, nil)
+	resList, err := gwCli.BrowseResources(context.Background(), BrowseQuery{Page: 1, PageSize: 20})
+	if err != nil || resList.Total != 0 {
+		t.Fatalf("expected 0 resources remaining on gateway, got err=%v total=%d", err, resList.Total)
 	}
 }
 
@@ -346,11 +398,13 @@ func TestFlatDirScanFastPathAndBFSHallback(t *testing.T) {
 	}
 
 	cfg := &gcfg.Config{
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "剧集 STRM", Enabled: true, Path: "/video/剧集", DriverName: "Qoo 微信小程序"},
+			},
+		},
 		HexPool: gcfg.HexPoolConfig{
-			Enabled:       false, // local allowlist sync without gateway
-			PublishDriver: "Qoo 微信小程序",
-			PublishMode:   "dirs",
-			PublishDirs:   []string{"/video/剧集"},
+			Enabled: false,
 		},
 	}
 	mgr := NewManager(ManagerOptions{

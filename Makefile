@@ -11,17 +11,21 @@ GO ?= $(shell if command -v go >/dev/null 2>&1; then command -v go; elif [ -x /o
 # 二进制文件
 CADDY_BIN := $(PROJECT_ROOT)/caddy
 SERVER_BIN := $(PROJECT_ROOT)/server
-HEXPOOL_BIN := $(PROJECT_ROOT)/hexpool
 DRIVER_DIR := $(PROJECT_ROOT)/plugins/drivers
 SOURCE_DIR := $(PROJECT_ROOT)/plugins/sources
 DOWNLOADER_DIR := $(PROJECT_ROOT)/plugins/downloaders
 WEBDAV_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-webdav
 OPENLIST_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-openlist
 P115_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-115
+PAN123_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-123pan
+GUANGYA_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-guangyapan
+ALIPAN_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-alipan
+CLOUD189_DRIVER_BIN := $(DRIVER_DIR)/hexgate-driver-cloud189
 PANSOU_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-pansou
 TG_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-tg
 ANIME_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-anime
 PT_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-pt
+DIAN115_SOURCE_BIN := $(SOURCE_DIR)/hexgate-source-dian115
 QB_DOWNLOADER_BIN := $(DOWNLOADER_DIR)/hexgate-downloader-qbittorrent
 TR_DOWNLOADER_BIN := $(DOWNLOADER_DIR)/hexgate-downloader-transmission
 
@@ -64,10 +68,6 @@ $(SERVER_BIN): $(GO_SOURCES) go.mod go.sum Makefile | check-go
 	@echo "=== 编译 server ==="
 	GOWORK=off $(GO) build -ldflags="$(SERVER_LDFLAGS)" -o $(SERVER_BIN) ./cmd/server/
 
-$(HEXPOOL_BIN): $(GO_SOURCES) go.mod go.sum Makefile | check-go
-	@echo "=== 编译 HexPool 独立网关 ==="
-	GOWORK=off CGO_ENABLED=0 $(GO) build -ldflags="$(SERVER_LDFLAGS)" -o $(HEXPOOL_BIN) ./cmd/hexpool/
-
 $(WEBDAV_DRIVER_BIN): $(GO_SOURCES) drivers/webdav/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 WebDAV 驱动插件 ==="
 	@mkdir -p $(DRIVER_DIR)
@@ -83,7 +83,27 @@ $(P115_DRIVER_BIN): $(GO_SOURCES) drivers/115/go.mod pkg/vfsplugin/go.mod | chec
 	@mkdir -p $(DRIVER_DIR)
 	GOWORK=off $(GO) build -C drivers/115 -ldflags="$(SERVER_LDFLAGS)" -o $(P115_DRIVER_BIN) .
 
-build-drivers: $(WEBDAV_DRIVER_BIN) $(OPENLIST_DRIVER_BIN) $(P115_DRIVER_BIN)
+$(PAN123_DRIVER_BIN): $(GO_SOURCES) drivers/123pan/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 123云盘 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	GOWORK=off $(GO) build -C drivers/123pan -ldflags="$(SERVER_LDFLAGS)" -o $(PAN123_DRIVER_BIN) .
+
+$(GUANGYA_DRIVER_BIN): $(GO_SOURCES) drivers/guangyapan/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 光鸭云盘 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	GOWORK=off $(GO) build -C drivers/guangyapan -ldflags="$(SERVER_LDFLAGS)" -o $(GUANGYA_DRIVER_BIN) .
+
+$(ALIPAN_DRIVER_BIN): $(GO_SOURCES) drivers/alipan/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 阿里云盘 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	GOWORK=off $(GO) build -C drivers/alipan -ldflags="$(SERVER_LDFLAGS)" -o $(ALIPAN_DRIVER_BIN) .
+
+$(CLOUD189_DRIVER_BIN): $(GO_SOURCES) drivers/cloud189/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译 天翼云盘 驱动插件 ==="
+	@mkdir -p $(DRIVER_DIR)
+	GOWORK=off $(GO) build -C drivers/cloud189 -ldflags="$(SERVER_LDFLAGS)" -o $(CLOUD189_DRIVER_BIN) .
+
+build-drivers: $(WEBDAV_DRIVER_BIN) $(OPENLIST_DRIVER_BIN) $(P115_DRIVER_BIN) $(PAN123_DRIVER_BIN) $(GUANGYA_DRIVER_BIN) $(ALIPAN_DRIVER_BIN) $(CLOUD189_DRIVER_BIN)
 
 $(PANSOU_SOURCE_BIN): $(GO_SOURCES) sources/pansou/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 PanSou 网盘源插件 ==="
@@ -105,7 +125,12 @@ $(PT_SOURCE_BIN): $(GO_SOURCES) sources/pt/go.mod pkg/vfsplugin/go.mod | check-g
 	@mkdir -p $(SOURCE_DIR)
 	GOWORK=off $(GO) build -C sources/pt -ldflags="$(SERVER_LDFLAGS)" -o $(PT_SOURCE_BIN) .
 
-build-sources: $(PANSOU_SOURCE_BIN) $(TG_SOURCE_BIN) $(ANIME_SOURCE_BIN) $(PT_SOURCE_BIN)
+$(DIAN115_SOURCE_BIN): $(GO_SOURCES) sources/dian115/go.mod pkg/vfsplugin/go.mod | check-go
+	@echo "=== 编译颠影 115 影视库源插件 ==="
+	@mkdir -p $(SOURCE_DIR)
+	GOWORK=off $(GO) build -C sources/dian115 -ldflags="$(SERVER_LDFLAGS)" -o $(DIAN115_SOURCE_BIN) .
+
+build-sources: $(PANSOU_SOURCE_BIN) $(TG_SOURCE_BIN) $(ANIME_SOURCE_BIN) $(PT_SOURCE_BIN) $(DIAN115_SOURCE_BIN)
 
 $(QB_DOWNLOADER_BIN): $(GO_SOURCES) downloaders/qbittorrent/go.mod pkg/vfsplugin/go.mod | check-go
 	@echo "=== 编译 qBittorrent 下载器插件 ==="
@@ -125,8 +150,8 @@ build-core: build-frontend $(CADDY_BIN) $(SERVER_BIN)
 
 # 校验内核依赖树不包含任何网盘驱动 SDK
 verify-core-deps:
-	@echo "=== 校验 cmd/server、cmd/caddy 与 cmd/hexpool 纯内核依赖树 ==="
-	@bad=$$(GOWORK=off $(GO) list -deps ./cmd/server ./cmd/caddy ./cmd/hexpool | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh" || true); \
+	@echo "=== 校验 cmd/server 与 cmd/caddy 纯内核依赖树 ==="
+	@bad=$$(GOWORK=off $(GO) list -deps ./cmd/server ./cmd/caddy | grep -E "driver115|driver115open|webdav|openlist|go-123pan|guangyaclient-go|aliyun-oss|crypt2go|aead/ecdh" || true); \
 	if [ -n "$$bad" ]; then \
 		echo "发现非内核驱动依赖:"; \
 		echo "$$bad"; \
@@ -142,10 +167,15 @@ test-all: | check-go
 	GOWORK=off $(GO) test -C drivers/webdav -count=1 ./...
 	GOWORK=off $(GO) test -C drivers/openlist -count=1 ./...
 	GOWORK=off $(GO) test -C drivers/115 -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/123pan -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/guangyapan -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/alipan -count=1 ./...
+	GOWORK=off $(GO) test -C drivers/cloud189 -count=1 ./...
 	GOWORK=off $(GO) test -C sources/pansou -count=1 ./...
 	GOWORK=off $(GO) test -C sources/tg -count=1 ./...
 	GOWORK=off $(GO) test -C sources/anime -count=1 ./...
 	GOWORK=off $(GO) test -C sources/pt -count=1 ./...
+	GOWORK=off $(GO) test -C sources/dian115 -count=1 ./...
 	GOWORK=off $(GO) test -C downloaders/qbittorrent -count=1 ./...
 	GOWORK=off $(GO) test -C downloaders/transmission -count=1 ./...
 
@@ -162,10 +192,10 @@ package-release: build-core build-drivers build-sources build-downloaders
 	cp $(PROJECT_ROOT)/data/config.example.yaml "$$stage/core/data/config.example.yaml"; \
 	cp -R $(PROJECT_ROOT)/frontend/dist "$$stage/core/frontend/dist"; \
 	tar -czf "$$out/hexgate-core-$$os-$$arch.tar.gz" -C "$$stage/core" .; \
-	for drv in webdav openlist 115; do \
+	for drv in webdav openlist 115 123pan guangyapan alipan cloud189; do \
 		tar -czf "$$out/hexgate-driver-$$drv-$$os-$$arch.tar.gz" -C "$(DRIVER_DIR)" "hexgate-driver-$$drv"; \
 	done; \
-	for src in pansou tg anime pt; do \
+	for src in pansou tg anime pt dian115; do \
 		tar -czf "$$out/hexgate-source-$$src-$$os-$$arch.tar.gz" -C "$(SOURCE_DIR)" "hexgate-source-$$src"; \
 	done; \
 	for dl in qbittorrent transmission; do \
@@ -175,7 +205,7 @@ package-release: build-core build-drivers build-sources build-downloaders
 	ls -lh "$$out"
 
 # 编译所有 Go 二进制文件（并行执行）
-build-go: $(CADDY_BIN) $(SERVER_BIN) $(HEXPOOL_BIN) build-drivers build-sources build-downloaders
+build-go: $(CADDY_BIN) $(SERVER_BIN) build-drivers build-sources build-downloaders
 	@echo "=== Go 二进制文件与全部外部插件编译完成（并行） ==="
 
 # 兼容旧命令名
@@ -313,7 +343,7 @@ stop:
 # 清理构建文件
 clean:
 	@echo "=== 清理构建文件 ==="
-	rm -f $(CADDY_BIN) $(SERVER_BIN) $(HEXPOOL_BIN)
+	rm -f $(CADDY_BIN) $(SERVER_BIN)
 	rm -rf $(DRIVER_DIR) $(SOURCE_DIR) $(DOWNLOADER_DIR) frontend/dist $(PROJECT_ROOT)/dist
 
 # 帮助信息

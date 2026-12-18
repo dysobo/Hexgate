@@ -10,7 +10,7 @@ import SmartLinkSubmitDialog from "@/components/SmartLinkSubmitDialog"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
-import { getErrorMessage, hasActive115Cookie, hasActiveCloudStorage, listCloudDriverOptions } from "@/lib/config"
+import { formatCloudDriverDisplayName, getErrorMessage, hasActive115Cookie, hasActiveCloudStorage, listCloudDriverOptions } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
 import { defaultShareTransfer, defaultTask, noStrmTasks, organizerRecordFetchLimit } from "./organizer/constants"
@@ -315,7 +315,7 @@ export default function OrganizerPage({ embedded = false }: { embedded?: boolean
                         {task.name || `整理任务 #${i + 1}`}
                       </span>
                       <Badge variant="primary">
-                        {task.task_type === "local" ? localModeLabel(task.local_mode) : (task.driver_name?.trim() || "云端整理")}
+                        {task.task_type === "local" ? localModeLabel(task.local_mode) : formatCloudDriverDisplayName(driverOptions, task.driver_name, "云端整理")}
                       </Badge>
                       {task.task_type === "cloud" && task.auto_generate_strm && (
                         <Badge variant="success">自动 STRM</Badge>

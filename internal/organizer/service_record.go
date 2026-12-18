@@ -91,6 +91,20 @@ func (s *Service) updateOrganizerRecordIdentity(id uint, file *vfs.File) {
 	if len(values) == 0 {
 		return
 	}
+	if file != nil && file.Size > 0 && s != nil && s.store != nil && id > 0 {
+		if rec, err := s.store.GetOrganizerRecord(id); err == nil && rec != nil && rec.TMDBID > 0 && strings.TrimSpace(rec.ReviewReason) == "" {
+			match := &TMDBMatch{
+				ID:         rec.TMDBID,
+				Type:       rec.MediaType,
+				Title:      rec.TMDBTitle,
+				Year:       rec.TMDBYear,
+				Confidence: rec.IdentityConfidence,
+			}
+			if review := EvaluateMatchSanity(match, rec.MediaType, file.Size); review != "" {
+				values["review_reason"] = review
+			}
+		}
+	}
 	s.updateOrganizerRecord(id, values)
 }
 

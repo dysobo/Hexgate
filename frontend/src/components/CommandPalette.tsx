@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import { useNavigate } from "react-router-dom"
 import {
   Bell,
@@ -63,7 +64,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
     return [
       { id: "nav-home", label: "总览", group: "工作台", icon: LayoutDashboard, keywords: "dashboard overview 首页 控制台", run: go("/") },
       { id: "nav-emby", label: "Emby 媒体（实时播放 · 用户）", group: "工作台", icon: Tv, keywords: "emby monitor users 监控 用户 活跃", run: go("/emby") },
-      { id: "nav-discover", label: "订阅与协作（资源订阅 · HexPool）", group: "媒体流", icon: Sparkles, keywords: "subscriptions hexpool 追更 订阅 秒传 协作", run: go("/discover") },
+      { id: "nav-discover", label: "资源订阅（追更 · 聚合搜索）", group: "媒体流", icon: Sparkles, keywords: "subscriptions 追更 订阅 搜索 补搜", run: go("/discover") },
       { id: "nav-pipeline", label: "媒体管线（STRM · 识别整理 · 上传）", group: "媒体流", icon: Workflow, keywords: "strm organizer upload 整理 上传 管线", run: go("/pipeline") },
       { id: "nav-downloaders", label: "下载器控制台（qBittorrent / Transmission 任务管理）", group: "媒体流", icon: Download, keywords: "downloader qbittorrent transmission torrent seed qb tr 下载器 种子 保种 限速", run: go("/downloaders") },
       { id: "nav-files", label: "文件管理（本地目录 · 云端存储）", group: "媒体流", icon: FolderOpen, keywords: "files 文件 管理 网盘 本地", run: go("/files") },
@@ -74,6 +75,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
       { id: "set-storage", label: "设置 · 存储池（115 号池 / WebDAV / OpenList）", group: "设置", icon: Cloud, keywords: "115 cookie 扫码 openlist webdav storage 存储池 qps 签到 同播", run: go("/settings/storage") },
       { id: "set-emby", label: "设置 · Emby 与风控（302 / 预热 / 多 IP / 客户端）", group: "设置", icon: Film, keywords: "emby 302 预热 删除 风控 ip 并发 客户端 白名单 monitor", run: go("/settings/emby") },
       { id: "set-extensions", label: "设置 · 扩展与协作（模块开关 / 资源源 / PT / 下载器 / HexPool）", group: "设置", icon: Puzzle, keywords: "source plugin downloader pansou tg pt anime mikan nyaa dmhy qbittorrent transmission hexpool 协作 插件 下载器 订阅源", run: go("/settings/extensions") },
+      { id: "set-hexpool", label: "设置 · HexPool 协作（接入配置 / 资源搜索 / 共享 / 传输记录）", group: "设置", icon: Puzzle, keywords: "hexpool 秒传 协作 共享 传输记录 网关 节点", run: go("/settings/hexpool") },
       { id: "set-notify", label: "设置 · 通知通道（SMTP / Bark / 企微 / Webhook）", group: "设置", icon: Bell, keywords: "notify notification bark smtp email serverchan wechat webhook 通知 邮件 推送", run: go("/settings/notify") },
 
       {
@@ -163,14 +165,15 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
 
   return (
     <>
-      {open && (
+      {open && createPortal(
         <div
+          data-ui-slot="dialog-overlay"
           className="fixed inset-0 z-[1300] flex items-start justify-center bg-black/48 px-3 pt-[8vh] sm:px-4 sm:pt-[12vh] backdrop-blur-md"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) onOpenChange(false)
           }}
         >
-          <div className="hg-glass w-full max-w-[560px] overflow-hidden rounded-[22px] border border-[var(--hg-hairline-strong)] text-popover-foreground shadow-[var(--hg-shadow-elevated)]">
+          <div data-ui-slot="dialog" className="hg-glass w-full max-w-[560px] overflow-hidden rounded-[22px] border border-[var(--hg-hairline-strong)] text-popover-foreground shadow-[var(--hg-shadow-elevated)]">
             <div className="flex h-13 items-center gap-2.5 sm:gap-3 border-b border-border px-4">
               <Search className="h-4 w-4 shrink-0 text-primary" />
               <input
@@ -231,7 +234,8 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
               <span className="font-mono">Hexgate Command</span>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
       <SmartLinkSubmitDialog open={linkDialogOpen} onOpenChange={setLinkDialogOpen} />
       <EpisodePlanDrawer open={planDrawerOpen} onOpenChange={setPlanDrawerOpen} />

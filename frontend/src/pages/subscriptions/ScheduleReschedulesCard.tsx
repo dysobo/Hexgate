@@ -243,19 +243,19 @@ export default function ScheduleReschedulesCard({
 
   return (
     <div className="rounded-3xl border border-border/70 bg-card/65 backdrop-blur-xl p-5 space-y-5">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="h-9 w-9 rounded-2xl bg-primary/12 text-primary flex items-center justify-center">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+          <div className="h-9 w-9 shrink-0 rounded-2xl bg-primary/12 text-primary flex items-center justify-center">
             <CalendarClock className="h-4.5 w-4.5" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h3 className="text-sm font-semibold">排播改期追踪 · 电影档期阶段 · 单集抢占锁</h3>
             <p className="text-xs text-muted-foreground">
               自动记录 TMDB 调档历史，并在多源并发投递时通过数据库唯一锁防止同集重复下载
             </p>
           </div>
         </div>
-        <Button variant="ghost" size="sm" onClick={() => void refresh()} disabled={loading}>
+        <Button variant="ghost" size="sm" className="shrink-0" onClick={() => void refresh()} disabled={loading}>
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
         </Button>
       </div>
@@ -289,11 +289,11 @@ export default function ScheduleReschedulesCard({
                       改期 ×{item.rescheduled_count}
                     </Badge>
                   </div>
-                  <div className="flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground">
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-mono text-muted-foreground">
                     <span className="line-through opacity-70">{item.previous_air_date}</span>
-                    <ArrowRight className="h-3 w-3 text-amber-500" />
+                    <ArrowRight className="h-3 w-3 shrink-0 text-amber-500" />
                     <span className="text-foreground font-semibold">{item.air_date}</span>
-                    {item.platform && <span className="font-sans">· {item.platform}</span>}
+                    {item.platform && <span className="font-sans break-words">· {item.platform}</span>}
                   </div>
                 </div>
               ))}
@@ -328,7 +328,7 @@ export default function ScheduleReschedulesCard({
                         {meta.label}
                       </Badge>
                     </div>
-                    <div className="text-[11px] text-muted-foreground flex items-center gap-1.5">
+                    <div className="text-[11px] text-muted-foreground flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                       <span>档期：{ms.release_date || "待定"}</span>
                       {ms.previous_release_date && (
                         <span className="text-amber-500">（原 {ms.previous_release_date}）</span>

@@ -192,7 +192,7 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey }
       onClose={() => onOpenChange(false)}
       title="三坐标逐文件整理计划"
       description="查看并调整每个文件的 源季集 → 入库季集 → TMDB 规范季集 映射，支持拆分合集逐集勾选"
-      width="max-w-4xl"
+      width="896px"
     >
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2">
@@ -246,60 +246,26 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey }
               </div>
             ) : (
               <div className="rounded-2xl border border-border/70 overflow-hidden bg-card/50">
-                <div className="grid grid-cols-[28px_1fr_92px_138px_92px_72px] gap-2 px-3 py-2 text-[11px] font-medium text-muted-foreground border-b border-border/60 bg-muted/30">
-                  <span>选</span>
-                  <span>文件路径</span>
-                  <span>源坐标</span>
-                  <span>入库坐标（可改）</span>
-                  <span>TMDB 规范</span>
-                  <span>状态</span>
-                </div>
-                <div className="max-h-[420px] overflow-y-auto divide-y divide-border/50">
+                {/* 移动端堆叠卡片视图 */}
+                <div className="max-h-[460px] overflow-y-auto divide-y divide-border/50 md:hidden">
                   {rows.map((r) => (
                     <div
                       key={r.id}
-                      className={`grid grid-cols-[28px_1fr_92px_138px_92px_72px] gap-2 items-center px-3 py-2 text-xs ${
-                        r.selected ? "" : "opacity-55"
-                      }`}
+                      className={`space-y-2 p-3 text-xs ${r.selected ? "" : "opacity-55"}`}
                     >
-                      <input
-                        type="checkbox"
-                        checked={r.selected}
-                        onChange={(e) => patchRowLocal(r.id, { selected: e.target.checked })}
-                        className="rounded border-input accent-primary"
-                      />
-                      <div className="min-w-0">
-                        <div className="truncate font-mono text-[11px]" title={r.file_path}>
-                          {r.file_path}
+                      <div className="flex items-start gap-2">
+                        <input
+                          type="checkbox"
+                          checked={r.selected}
+                          onChange={(e) => patchRowLocal(r.id, { selected: e.target.checked })}
+                          className="mt-0.5 shrink-0 rounded border-input accent-primary"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="break-all font-mono text-[11.5px] leading-snug text-foreground" title={r.file_path}>
+                            {r.file_path}
+                          </div>
+                          {r.note && <div className="mt-0.5 break-words text-[10.5px] text-amber-600 dark:text-amber-400">{r.note}</div>}
                         </div>
-                        {r.note && <div className="text-[10px] text-amber-600 dark:text-amber-400 truncate">{r.note}</div>}
-                      </div>
-                      <div className="font-mono text-[11px] text-muted-foreground">
-                        {fmtSE(r.source_season, r.source_episode)}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <span className="text-[10px] text-muted-foreground">S</span>
-                        <Input
-                          type="number"
-                          min={0}
-                          value={r.library_season}
-                          onChange={(e) => patchRowLocal(r.id, { library_season: Number(e.target.value) || 0 })}
-                          className="h-7 w-12 px-1.5 text-[11px] font-mono"
-                        />
-                        <span className="text-[10px] text-muted-foreground">E</span>
-                        <Input
-                          type="number"
-                          min={0}
-                          value={r.library_episode}
-                          onChange={(e) => patchRowLocal(r.id, { library_episode: Number(e.target.value) || 0 })}
-                          className="h-7 w-12 px-1.5 text-[11px] font-mono"
-                        />
-                      </div>
-                      <div className="font-mono text-[11px] text-primary flex items-center gap-1">
-                        <ArrowRight className="h-3 w-3 opacity-60" />
-                        {fmtSE(r.canonical_season, r.canonical_episode)}
-                      </div>
-                      <div>
                         <Badge
                           variant={
                             r.organize_status === "completed"
@@ -310,7 +276,7 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey }
                                   ? "blue"
                                   : "outline"
                           }
-                          className="text-[10px]"
+                          className="shrink-0 text-[10px]"
                         >
                           {r.organize_status === "completed"
                             ? "已整理"
@@ -321,13 +287,122 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey }
                                 : "跳过"}
                         </Badge>
                       </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pl-5">
+                        <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                          <span>源 {fmtSE(r.source_season, r.source_episode)}</span>
+                          <ArrowRight className="h-3 w-3 opacity-60" />
+                          <span className="text-primary">TMDB {fmtSE(r.canonical_season, r.canonical_episode)}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] text-muted-foreground">S</span>
+                          <Input
+                            type="number"
+                            min={0}
+                            value={r.library_season}
+                            onChange={(e) => patchRowLocal(r.id, { library_season: Number(e.target.value) || 0 })}
+                            className="h-8 w-14 px-2 py-1 text-center text-xs font-mono [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                          />
+                          <span className="text-[11px] text-muted-foreground">E</span>
+                          <Input
+                            type="number"
+                            min={0}
+                            value={r.library_episode}
+                            onChange={(e) => patchRowLocal(r.id, { library_episode: Number(e.target.value) || 0 })}
+                            className="h-8 w-14 px-2 py-1 text-center text-xs font-mono [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                          />
+                        </div>
+                      </div>
                     </div>
                   ))}
+                </div>
+
+                {/* 桌面端六列表格视图 */}
+                <div className="hidden md:block overflow-x-auto">
+                  <div className="min-w-[680px]">
+                    <div className="grid grid-cols-[28px_1fr_92px_138px_92px_72px] gap-2 px-3 py-2 text-[11px] font-medium text-muted-foreground border-b border-border/60 bg-muted/30">
+                      <span>选</span>
+                      <span>文件路径</span>
+                      <span>源坐标</span>
+                      <span>入库坐标（可改）</span>
+                      <span>TMDB 规范</span>
+                      <span>状态</span>
+                    </div>
+                    <div className="max-h-[420px] overflow-y-auto divide-y divide-border/50">
+                      {rows.map((r) => (
+                        <div
+                          key={r.id}
+                          className={`grid grid-cols-[28px_1fr_92px_138px_92px_72px] gap-2 items-center px-3 py-2 text-xs ${
+                            r.selected ? "" : "opacity-55"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={r.selected}
+                            onChange={(e) => patchRowLocal(r.id, { selected: e.target.checked })}
+                            className="rounded border-input accent-primary"
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-mono text-[11px]" title={r.file_path}>
+                              {r.file_path}
+                            </div>
+                            {r.note && <div className="text-[10px] text-amber-600 dark:text-amber-400 truncate">{r.note}</div>}
+                          </div>
+                          <div className="font-mono text-[11px] text-muted-foreground">
+                            {fmtSE(r.source_season, r.source_episode)}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <span className="text-[10px] text-muted-foreground">S</span>
+                            <Input
+                              type="number"
+                              min={0}
+                              value={r.library_season}
+                              onChange={(e) => patchRowLocal(r.id, { library_season: Number(e.target.value) || 0 })}
+                              className="h-7 w-12 px-1.5 py-0.5 text-[11px] font-mono"
+                            />
+                            <span className="text-[10px] text-muted-foreground">E</span>
+                            <Input
+                              type="number"
+                              min={0}
+                              value={r.library_episode}
+                              onChange={(e) => patchRowLocal(r.id, { library_episode: Number(e.target.value) || 0 })}
+                              className="h-7 w-12 px-1.5 py-0.5 text-[11px] font-mono"
+                            />
+                          </div>
+                          <div className="font-mono text-[11px] text-primary flex items-center gap-1">
+                            <ArrowRight className="h-3 w-3 opacity-60" />
+                            {fmtSE(r.canonical_season, r.canonical_episode)}
+                          </div>
+                          <div>
+                            <Badge
+                              variant={
+                                r.organize_status === "completed"
+                                  ? "success"
+                                  : r.organize_status === "failed"
+                                    ? "destructive"
+                                    : r.selected
+                                      ? "blue"
+                                      : "outline"
+                              }
+                              className="text-[10px]"
+                            >
+                              {r.organize_status === "completed"
+                                ? "已整理"
+                                : r.organize_status === "failed"
+                                  ? "失败"
+                                  : r.selected
+                                    ? "待整理"
+                                    : "跳过"}
+                            </Badge>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
 
-            <div className="flex items-center justify-between pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               {activeKey ? (
                 <Button
                   variant="ghost"
@@ -341,7 +416,7 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey }
               ) : (
                 <div />
               )}
-              <div className="flex items-center gap-2">
+              <div className="ml-auto flex items-center gap-2">
                 <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
                   关闭
                 </Button>

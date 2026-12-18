@@ -541,3 +541,41 @@ func TestProcessLocalStandaloneVideoRoutesEpisodesToTVDest(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }
+
+func TestLocalTaskForwardsLockedMediaHintToResolveMatch(t *testing.T) {
+	root := t.TempDir()
+	epPath := filepath.Join(root, "Completely.Wrong.Name.S01E02.1080p.WEB-DL.mkv")
+	if err := os.WriteFile(epPath, []byte("video"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tmdb := newLocalTaskTestTMDB(t)
+	task := gcfg.OrganizerTask{
+		Name:          "local-locked",
+		MovieDestPath: filepath.Join(root, "dest", "movie"),
+		TVDestPath:    filepath.Join(root, "dest", "tv"),
+		LocalMode:     "copy",
+	}
+	stats := &localRunStats{}
+	var moved []string
+
+	lockedCtx := withLocalMediaHint(context.Background(), &MediaHint{
+		Context: MediaContext{
+			Mode:           MediaIdentityLocked,
+			Origin:         MediaOriginSubscription,
+			MediaType:      "tv",
+			TMDBID:         20,
+			CanonicalTitle: "订阅剧名",
+			Year:           2020,
+		},
+	})
+	(&Service{}).processLocalStandaloneVideo(lockedCtx, tmdb, &task, func(src, dst string) error {
+		moved = append(moved, dst)
+		return nil
+	}, localFileEntry{Name: filepath.Base(epPath), Path: epPath, Size: 5}, 0, stats, nil, nil)
+
+	want := filepath.Join(task.TVDestPath, "订阅剧名 (2020)", "Season 1", "订阅剧名 - S01E02.mkv")
+	if len(moved) != 1 || moved[0] != want {
+		t.Fatalf("locked local task moved = %#v, want [%q]", moved, want)
+	}
+}

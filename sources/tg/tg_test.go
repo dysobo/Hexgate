@@ -11,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
@@ -741,6 +744,17 @@ func TestBackfillResumeAndActions(t *testing.T) {
 	if err != nil || stats.TotalItems != 0 {
 		t.Fatalf("expected 0 items after clear_history, got %+v, err=%v", stats, err)
 	}
+
+	// Legacy alias backfill_history should remain accepted for cached frontends.
+	aliasResp, err := inst.ExecuteAction(ctx, "backfill_history", map[string]any{"max_pages": 1})
+	if err != nil || !aliasResp.OK {
+		t.Fatalf("backfill_history alias failed: %v, resp=%+v", err, aliasResp)
+	}
+	waitBackfill()
+	stats, err = inst.history.Stats(ctx, nil)
+	if err != nil || stats.TotalItems != 1 {
+		t.Fatalf("expected 1 indexed item via backfill_history alias, got %+v, err=%v", stats, err)
+	}
 }
 
 func TestRealtimeMonitorCaptureScopeHistoryAndFeedPriority(t *testing.T) {
@@ -949,5 +963,323 @@ func TestProxyParsingValidationAndDiagnoseVisibility(t *testing.T) {
 	}
 	if diag.OK || !strings.Contains(diag.Message, "强制直连") {
 		t.Fatalf("expected failure DiagnoseSource message to show proxy mode, got: %+v", diag)
+	}
+}
+
+func TestMTProtoRetryMiddleware(t *testing.T) {
+	t.Run("retries transient 500 RPC_CALL_FAIL then succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		mw := newMTProtoRetryMiddleware(3, time.Millisecond)
+		inv := mw.Handle(telegram.InvokeFunc(func(_ context.Context, _ bin.Encoder, _ bin.Decoder) error {
+			n := attempts.Add(1)
+			if n <= 2 {
+				return fmt.Errorf("rpcDoRequest: %w", tgerr.New(500, "RPC_CALL_FAIL"))
+			}
+			return nil
+		}))
+		if err := inv.Invoke(context.Background(), nil, nil); err != nil {
+			t.Fatalf("expected success after 2 retries, got err: %v", err)
+		}
+		if got := attempts.Load(); got != 3 {
+			t.Fatalf("expected 3 attempts, got %d", got)
+		}
+	})
+
+	t.Run("does not retry non-5xx or long flood wait", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"401 auth", tgerr.New(401, "AUTH_KEY_UNREGISTERED")},
+			{"400 bad request", tgerr.New(400, "PEER_ID_INVALID")},
+			{"long flood wait", tgerr.New(420, "FLOOD_WAIT_30")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var attempts atomic.Int32
+				mw := newMTProtoRetryMiddleware(3, time.Millisecond)
+				inv := mw.Handle(telegram.InvokeFunc(func(_ context.Context, _ bin.Encoder, _ bin.Decoder) error {
+					attempts.Add(1)
+					return tc.err
+				}))
+				if err := inv.Invoke(context.Background(), nil, nil); err == nil {
+					t.Fatalf("expected error %v, got nil", tc.err)
+				}
+				if got := attempts.Load(); got != 1 {
+					t.Fatalf("expected 1 attempt without retry, got %d", got)
+				}
+			})
+		}
+	})
+
+	t.Run("stops promptly on context cancellation during backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts atomic.Int32
+		mw := newMTProtoRetryMiddleware(3, 5*time.Second)
+		inv := mw.Handle(telegram.InvokeFunc(func(_ context.Context, _ bin.Encoder, _ bin.Decoder) error {
+			attempts.Add(1)
+			cancel()
+			return tgerr.New(500, "RPC_CALL_FAIL")
+		}))
+		err := inv.Invoke(ctx, nil, nil)
+		if err == nil {
+			t.Fatalf("expected error on canceled context")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("expected 1 attempt before cancel, got %d", got)
+		}
+	})
+}
+
+func mockTGDialogsClient(t *testing.T, handler func(req *tg.MessagesGetDialogsRequest) (tg.MessagesDialogsClass, error)) *tg.Client {
+	t.Helper()
+	return tg.NewClient(telegram.InvokeFunc(func(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+		req, ok := input.(*tg.MessagesGetDialogsRequest)
+		if !ok {
+			t.Fatalf("unexpected RPC request type %T", input)
+		}
+		res, err := handler(req)
+		if err != nil {
+			return err
+		}
+		box, ok := output.(*tg.MessagesDialogsBox)
+		if !ok {
+			t.Fatalf("unexpected RPC output type %T", output)
+		}
+		box.Dialogs = res
+		return nil
+	}))
+}
+
+func TestFetchJoinedChannelsPaginationAndCursor(t *testing.T) {
+	// Build a full page (50 dialogs) for folder 0 page 0:
+	// - Dialog 0: Channel 1001 whose TopMessage ID=42 has Date=1999999999 (colliding msg ID)
+	// - Dialogs 1..48: Private user chats
+	// - Dialog 49 (page tail): Private user 90099 whose TopMessage ID=42 is a *tg.MessageService with Date=1700000100
+	var page0Dialogs []tg.DialogClass
+	var page0Users []tg.UserClass
+	var page0Messages []tg.MessageClass
+
+	page0Dialogs = append(page0Dialogs, &tg.Dialog{
+		Peer:       &tg.PeerChannel{ChannelID: 1001},
+		TopMessage: 42,
+		Pts:        10,
+	})
+	page0Messages = append(page0Messages, &tg.Message{
+		ID:     42,
+		PeerID: &tg.PeerChannel{ChannelID: 1001},
+		Date:   1999999999,
+	})
+	for i := 1; i <= 48; i++ {
+		uid := int64(90000 + i)
+		page0Dialogs = append(page0Dialogs, &tg.Dialog{
+			Peer:       &tg.PeerUser{UserID: uid},
+			TopMessage: 100 + i,
+		})
+		page0Users = append(page0Users, &tg.User{ID: uid, AccessHash: uid * 10})
+		page0Messages = append(page0Messages, &tg.Message{
+			ID:     100 + i,
+			PeerID: &tg.PeerUser{UserID: uid},
+			Date:   1700001000 - i,
+		})
+	}
+	page0Dialogs = append(page0Dialogs, &tg.Dialog{
+		Peer:       &tg.PeerUser{UserID: 90099},
+		TopMessage: 42,
+	})
+	page0Users = append(page0Users, &tg.User{ID: 90099, AccessHash: 999888})
+	page0Messages = append(page0Messages, &tg.MessageService{
+		ID:     42,
+		PeerID: &tg.PeerUser{UserID: 90099},
+		Date:   1700000100,
+	})
+
+	var gotPage1Req *tg.MessagesGetDialogsRequest
+	api := mockTGDialogsClient(t, func(req *tg.MessagesGetDialogsRequest) (tg.MessagesDialogsClass, error) {
+		folderID, hasFolder := req.GetFolderID()
+		if !hasFolder {
+			t.Fatalf("expected FolderID flag to be set on MessagesGetDialogsRequest")
+		}
+		switch {
+		case folderID == 0 && req.OffsetID == 0:
+			return &tg.MessagesDialogsSlice{
+				Count:    51,
+				Dialogs:  page0Dialogs,
+				Messages: page0Messages,
+				Chats: []tg.ChatClass{
+					&tg.Channel{ID: 1001, AccessHash: 111, Title: "Main Public", Username: "main_pub", Broadcast: true},
+				},
+				Users: page0Users,
+			}, nil
+		case folderID == 0 && req.OffsetID == 42:
+			cp := *req
+			gotPage1Req = &cp
+			return &tg.MessagesDialogsSlice{
+				Count: 51,
+				Dialogs: []tg.DialogClass{
+					&tg.Dialog{Peer: &tg.PeerChannel{ChannelID: 1002}, TopMessage: 5, Pts: 2},
+				},
+				Messages: []tg.MessageClass{
+					&tg.Message{ID: 5, PeerID: &tg.PeerChannel{ChannelID: 1002}, Date: 1699999000},
+				},
+				Chats: []tg.ChatClass{
+					&tg.Channel{ID: 1002, AccessHash: 222, Title: "Main Private", Broadcast: true},
+				},
+			}, nil
+		case folderID == 1 && req.OffsetID == 0:
+			return &tg.MessagesDialogs{
+				Dialogs: []tg.DialogClass{
+					&tg.Dialog{Peer: &tg.PeerChannel{ChannelID: 1003}, TopMessage: 9, Pts: 3},
+				},
+				Messages: []tg.MessageClass{
+					&tg.Message{ID: 9, PeerID: &tg.PeerChannel{ChannelID: 1003}, Date: 1699998000},
+				},
+				Chats: []tg.ChatClass{
+					&tg.Channel{ID: 1003, AccessHash: 333, Title: "Archived Channel", Username: "arch_ch", Broadcast: true},
+				},
+			}, nil
+		default:
+			t.Fatalf("unexpected MessagesGetDialogsRequest: folder=%d offsetID=%d offsetDate=%d", folderID, req.OffsetID, req.OffsetDate)
+			return nil, nil
+		}
+	})
+
+	channels, byID, err := fetchJoinedChannels(context.Background(), api)
+	if err != nil {
+		t.Fatalf("fetchJoinedChannels failed: %v", err)
+	}
+	if gotPage1Req == nil {
+		t.Fatalf("expected page 1 to be fetched after trailing PeerUser dialog")
+	}
+	if gotPage1Req.OffsetDate != 1700000100 {
+		t.Fatalf("expected page 1 OffsetDate=1700000100 from user MessageService (not colliding channel date), got %d", gotPage1Req.OffsetDate)
+	}
+	up, ok := gotPage1Req.OffsetPeer.(*tg.InputPeerUser)
+	if !ok || up.UserID != 90099 || up.AccessHash != 999888 {
+		t.Fatalf("expected page 1 OffsetPeer=InputPeerUser(90099, 999888), got %#v", gotPage1Req.OffsetPeer)
+	}
+	if len(channels) != 3 || len(byID) != 3 {
+		t.Fatalf("expected 3 channels across 2 pages + archive folder, got channels=%+v byID=%d", channels, len(byID))
+	}
+	if channels[0].Target != "main_pub" || channels[1].Target != "-1001002" || channels[2].Target != "arch_ch" {
+		t.Fatalf("unexpected channel targets: %+v", channels)
+	}
+}
+
+func TestFetchJoinedChannels5xxFallbackAndPartialResilience(t *testing.T) {
+	t.Run("degrades limit and excludes pinned on 500 RPC_CALL_FAIL", func(t *testing.T) {
+		var calls []string
+		api := mockTGDialogsClient(t, func(req *tg.MessagesGetDialogsRequest) (tg.MessagesDialogsClass, error) {
+			folderID, _ := req.GetFolderID()
+			calls = append(calls, fmt.Sprintf("f=%d,l=%d,ep=%v", folderID, req.Limit, req.ExcludePinned))
+			if folderID == 0 && (!req.ExcludePinned || req.Limit > joinedChannelsFallbackLimit) {
+				return nil, fmt.Errorf("rpcDoRequest: %w", tgerr.New(500, "RPC_CALL_FAIL"))
+			}
+			if folderID == 1 {
+				// Archive folder fails with 500 -> should still return folder 0 channels.
+				return nil, fmt.Errorf("rpcDoRequest: %w", tgerr.New(500, "RPC_CALL_FAIL"))
+			}
+			return &tg.MessagesDialogs{
+				Dialogs: []tg.DialogClass{
+					&tg.Dialog{Peer: &tg.PeerChannel{ChannelID: 2001}, TopMessage: 1},
+				},
+				Messages: []tg.MessageClass{
+					&tg.Message{ID: 1, PeerID: &tg.PeerChannel{ChannelID: 2001}, Date: 1700000500},
+				},
+				Chats: []tg.ChatClass{
+					&tg.Channel{ID: 2001, AccessHash: 555, Title: "Recovered Channel", Username: "rec_ch", Broadcast: true},
+				},
+			}, nil
+		})
+
+		channels, _, err := fetchJoinedChannels(context.Background(), api)
+		if err != nil {
+			t.Fatalf("expected fallback recovery, got err: %v (calls=%v)", err, calls)
+		}
+		if len(channels) != 1 || channels[0].Target != "rec_ch" {
+			t.Fatalf("unexpected recovered channels: %+v", channels)
+		}
+		if len(calls) < 3 || calls[0] != "f=0,l=50,ep=false" || calls[1] != "f=0,l=20,ep=false" || calls[2] != "f=0,l=20,ep=true" {
+			t.Fatalf("unexpected fallback call sequence: %v", calls)
+		}
+	})
+
+	t.Run("does not fallback on non-5xx auth error", func(t *testing.T) {
+		callCount := 0
+		api := mockTGDialogsClient(t, func(_ *tg.MessagesGetDialogsRequest) (tg.MessagesDialogsClass, error) {
+			callCount++
+			return nil, tgerr.New(401, "AUTH_KEY_UNREGISTERED")
+		})
+		_, _, err := fetchJoinedChannels(context.Background(), api)
+		if err == nil || !tgerr.Is(err, "AUTH_KEY_UNREGISTERED") {
+			t.Fatalf("expected AUTH_KEY_UNREGISTERED error, got %v", err)
+		}
+		if callCount != 1 {
+			t.Fatalf("expected immediate failure without fallback for 401, got %d calls", callCount)
+		}
+	})
+
+	t.Run("formatListChannelsError clarifies Telegram 500", func(t *testing.T) {
+		err := formatListChannelsError(fmt.Errorf("rpcDoRequest: %w", tgerr.New(500, "RPC_CALL_FAIL")))
+		if !strings.Contains(err.Error(), "Telegram 服务端 500") || !strings.Contains(err.Error(), "RPC_CALL_FAIL") {
+			t.Fatalf("unexpected formatted 500 error: %v", err)
+		}
+	})
+}
+
+func TestSearchSourcesFiltersSynopsisNoise(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`
+<div class="tgme_widget_message_wrap">
+  <div class="tgme_widget_message" data-post="ShareCh/201">
+    <div class="tgme_widget_message_text">黑色月光 (2024) 更新至 25 集 已刮削 4K 28.2G<br/>评分: 9.0, 语言: 广州话 / 廣州話 | 简介: 与卓慧云的斗争愈演愈烈，成风的出现改变了人生。<br/>https://115cdn.com/s/noise201?password=8023</div>
+    <time datetime="2024-10-26T10:00:00+00:00"></time>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap">
+  <div class="tgme_widget_message" data-post="ShareCh/202">
+    <div class="tgme_widget_message_text">广州风云 (2026) 第1-6集 4K<br/>https://115cdn.com/s/match202?password=1234</div>
+    <time datetime="2026-12-17T10:00:00+00:00"></time>
+  </div>
+</div>`))
+	}))
+	defer srv.Close()
+
+	plug := &TGSourcePlugin{}
+	plug.SetStateDir(t.TempDir())
+	defer func() {
+		if plug.historyStore != nil {
+			_ = plug.historyStore.Close()
+		}
+	}()
+	rawInst, err := plug.BuildInstance(context.Background(), vfsplugin.InstanceConfig{
+		ID:      "tg-noise-test",
+		Name:    "TG Noise Test",
+		Type:    "tg",
+		BaseURL: srv.URL,
+		Extra: map[string]any{
+			"channels":             "ShareCh",
+			"search_pages":         1,
+			"enable_history_index": false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildInstance: %v", err)
+	}
+	inst := rawInst.(*tgInstance)
+	defer inst.Close()
+
+	res, err := inst.SearchSources(context.Background(), vfsplugin.SourceSearchRequest{
+		Query: "广州风云",
+		Limit: 20,
+	})
+	if err != nil {
+		t.Fatalf("SearchSources: %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("expected only 1 relevant item after filtering synopsis noise, got %d: %+v", len(res.Items), res.Items)
+	}
+	if !strings.Contains(res.Items[0].Title, "广州风云") {
+		t.Fatalf("expected 广州风云 item, got %+v", res.Items[0])
 	}
 }

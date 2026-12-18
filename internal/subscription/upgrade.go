@@ -42,9 +42,22 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 	touchedSubs := map[uint]bool{}
 	now := s.now()
 
+	subStatusCache := make(map[uint]string)
 	for i := range items {
 		w := items[i]
 		if w.PipelineJobID == nil || *w.PipelineJobID == 0 {
+			continue
+		}
+		subStatus, cached := subStatusCache[w.SubscriptionID]
+		if !cached {
+			if sub, sErr := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, w.SubscriptionID); sErr == nil && sub != nil {
+				subStatus = sub.Status
+			} else {
+				subStatus = "deleted"
+			}
+			subStatusCache[w.SubscriptionID] = subStatus
+		}
+		if subStatus == database.SubscriptionStatusPaused || subStatus == "deleted" {
 			continue
 		}
 		rep.Checked++
@@ -55,18 +68,80 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 		}
 
 		sel := decodeSelectionState(w.SelectionStateJSON)
+		rollbackUnit := func(reason string, blacklistAttempt bool) {
+			if blacklistAttempt && w.ActiveAttemptID != nil && *w.ActiveAttemptID > 0 {
+				failMsg := strings.TrimSpace(reason)
+				if failMsg == "" {
+					failMsg = "媒体流水线整理/STRM 失败"
+				}
+				_ = s.store.DB.Model(&database.SubscriptionAttempt{}).
+					Where("id = ?", *w.ActiveAttemptID).
+					Updates(map[string]any{
+						"status":         database.AttemptStatusFailed,
+						"blacklisted":    true,
+						"failure_reason": failMsg,
+						"updated_at":     now,
+					}).Error
+			}
+			if sel != nil && sel.UpgradePending && sel.UpgradeFromQuality != nil {
+				// Safe zero-loss rollback: restore previous fulfilled baseline, old cloud file untouched.
+				oldQualJSON, _ := sel.UpgradeFromQuality.MarshalFullJSON()
+				updates := map[string]any{
+					"status":               database.WantedStatusFulfilled,
+					"current_storage_id":   sel.UpgradeFromStorageID,
+					"current_file_path":    sel.UpgradeFromFilePath,
+					"current_quality_json": oldQualJSON,
+					"selection_state_json": "",
+					"active_attempt_id":    nil,
+					"pipeline_job_id":      nil,
+					"updated_at":           now,
+				}
+				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(updates).Error
+				rep.Reverted++
+				touchedSubs[w.SubscriptionID] = true
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: w.SubscriptionID,
+					WantedItemID:   &w.ID,
+					EventType:      "upgrade_failed_reverted",
+					Summary:        fmt.Sprintf("洗版整理/STRM 失败（%s），已无损回退保留原云端版本，旧文件未受影响", reason),
+				})
+			} else {
+				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
+					"status":            database.WantedStatusWanted,
+					"active_attempt_id": nil,
+					"pipeline_job_id":   nil,
+					"next_search_at":    &now,
+					"updated_at":        now,
+				}).Error
+				rep.Reverted++
+				touchedSubs[w.SubscriptionID] = true
+			}
+		}
+
 		switch strings.ToLower(strings.TrimSpace(state.Status)) {
 		case database.MediaPipelineStatusSucceeded:
-			newPath := w.CurrentFilePath
+			// Safety guard for upgrades: if the pipeline ran the organizer but produced zero
+			// organized target files, NEVER treat the staging directory as the new file and
+			// NEVER enqueue the existing healthy file for deletion.
+			pickedPath := ""
 			if len(state.OrganizedPaths) > 0 {
-				if picked := pickOrganizedPathForUnit(w, state.OrganizedPaths); picked != "" {
-					newPath = picked
-				}
+				pickedPath = pickOrganizedPathForUnit(w, state.OrganizedPaths)
+			}
+			if sel != nil && sel.UpgradePending && state.UsedOrganizer && pickedPath == "" {
+				warnMsg := fmt.Sprintf("洗版流水线 #%d 未产生新的已整理文件，已中止旧文件回收并回退保留原版本", *w.PipelineJobID)
+				rep.Warnings = append(rep.Warnings, warnMsg)
+				rollbackUnit(warnMsg, true)
+				continue
+			}
+
+			newPath := w.CurrentFilePath
+			if pickedPath != "" {
+				newPath = pickedPath
 			}
 
 			var deletionID uint
 			if sel != nil && sel.UpgradePending && strings.TrimSpace(sel.UpgradeFromFilePath) != "" &&
-				!sameNormalizedCloudPath(sel.UpgradeFromFilePath, newPath) {
+				pickedPath != "" && !sameNormalizedCloudPath(sel.UpgradeFromFilePath, pickedPath) {
 				storageID := strings.TrimSpace(sel.UpgradeFromStorageID)
 				if storageID == "" {
 					storageID = w.CurrentStorageID
@@ -75,7 +150,7 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 				delID, dErr := upgrader.EnqueueUpgradeDeletion(ctx, UpgradeDeletionRequest{
 					StorageID:     storageID,
 					RemotePath:    sel.UpgradeFromFilePath,
-					NewRemotePath: newPath,
+					NewRemotePath: pickedPath,
 					Reason:        reason,
 				})
 				if dErr != nil {
@@ -117,39 +192,10 @@ func (s *Service) PollOrganizingWanted(ctx context.Context) (*OrganizingPollRepo
 			}
 
 		case database.MediaPipelineStatusFailed, database.MediaPipelineStatusNeedsReview:
-			if sel != nil && sel.UpgradePending && sel.UpgradeFromQuality != nil {
-				// Safe zero-loss rollback: restore previous fulfilled baseline, old cloud file untouched.
-				oldQualJSON, _ := sel.UpgradeFromQuality.MarshalFullJSON()
-				updates := map[string]any{
-					"status":               database.WantedStatusFulfilled,
-					"current_storage_id":   sel.UpgradeFromStorageID,
-					"current_file_path":    sel.UpgradeFromFilePath,
-					"current_quality_json": oldQualJSON,
-					"selection_state_json": "",
-					"active_attempt_id":    nil,
-					"pipeline_job_id":      nil,
-					"updated_at":           now,
-				}
-				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(updates).Error
-				rep.Reverted++
-				touchedSubs[w.SubscriptionID] = true
-				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
-					SubscriptionID: w.SubscriptionID,
-					WantedItemID:   &w.ID,
-					EventType:      "upgrade_failed_reverted",
-					Summary:        fmt.Sprintf("洗版整理/STRM 失败（%s），已无损回退保留原云端版本，旧文件未受影响", state.ErrorMessage),
-				})
-			} else {
-				_ = s.store.DB.Model(&database.SubscriptionWantedItem{}).Where("id = ?", w.ID).Updates(map[string]any{
-					"status":            database.WantedStatusWanted,
-					"active_attempt_id": nil,
-					"pipeline_job_id":   nil,
-					"next_search_at":    &now,
-					"updated_at":        now,
-				}).Error
-				rep.Reverted++
-				touchedSubs[w.SubscriptionID] = true
-			}
+			rollbackUnit(state.ErrorMessage, true)
+
+		case database.MediaPipelineStatusCancelled:
+			rollbackUnit("流水线已被人工释放或取消", false)
 		}
 	}
 
@@ -173,7 +219,7 @@ func (s *Service) evaluateUpgradeCandidates(
 	seasons []database.MediaSeason,
 	candidates []database.ResourceCandidate,
 ) (dispatched int, usedMethods []string, warnings []string) {
-	return s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, s.effectiveDeliveryOrder(sub))
+	return s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, s.effectiveDeliveryOrder(sub), true, -1)
 }
 
 func (s *Service) evaluateUpgradeCandidatesWithOrder(
@@ -183,11 +229,14 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	seasons []database.MediaSeason,
 	candidates []database.ResourceCandidate,
 	deliveryOrder []string,
+	allowPaidLazyUnlock bool,
+	maxSourceRank int,
 ) (dispatched int, usedMethods []string, warnings []string) {
 	candidates = s.filterCandidatesForSubscription(sub, candidates)
 	if !sub.UpgradeEnabled || len(candidates) == 0 || len(deliveryOrder) == 0 {
 		return 0, nil, nil
 	}
+	sourceRankMap, _, customSourceOrder := s.subscriptionSourcePriorityMap(sub)
 
 	allWanted, err := s.store.Subscriptions.ListWantedBySubscription(s.store.DB, sub.ID, true)
 	if err != nil || len(allWanted) == 0 {
@@ -337,7 +386,18 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 			continue
 		}
 
-		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "")
+		srcRank := 0
+		if customSourceOrder {
+			var matchedSrc bool
+			srcRank, matchedSrc = resolveCandidateSourceRank(cand, sourceRankMap)
+			if !matchedSrc {
+				continue
+			}
+			if maxSourceRank >= 0 && srcRank > maxSourceRank {
+				continue
+			}
+		}
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock)
 		if method == "" {
 			continue
 		}
@@ -349,6 +409,7 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 			matchedUnits: upgradeUnits,
 			method:       method,
 			tierRank:     tierRank,
+			sourceRank:   srcRank,
 		})
 	}
 
@@ -357,11 +418,21 @@ func (s *Service) evaluateUpgradeCandidatesWithOrder(
 	}
 
 	sort.Slice(scored, func(i, j int) bool {
+		if customSourceOrder && scored[i].sourceRank != scored[j].sourceRank {
+			return scored[i].sourceRank < scored[j].sourceRank
+		}
 		if scored[i].tierRank != scored[j].tierRank {
 			return scored[i].tierRank < scored[j].tierRank
 		}
 		if scored[i].verdict.Score != scored[j].verdict.Score {
 			return scored[i].verdict.Score > scored[j].verdict.Score
+		}
+		if len(scored[i].matchedUnits) != len(scored[j].matchedUnits) {
+			return len(scored[i].matchedUnits) > len(scored[j].matchedUnits)
+		}
+		ci, cj := candidateEffectiveUnlockCost(scored[i].cand), candidateEffectiveUnlockCost(scored[j].cand)
+		if ci != cj {
+			return ci < cj
 		}
 		return scored[i].cand.ID > scored[j].cand.ID
 	})

@@ -177,7 +177,7 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
       <Card className={playbackPanelClass}>
         <CardContent className="space-y-3.5 p-4">
           <div className="flex flex-wrap items-center gap-2">
-            <div className="relative min-w-[160px] flex-1">
+            <div className="relative w-full min-w-0 sm:min-w-[160px] sm:flex-1">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={historyFilters.media}
@@ -190,43 +190,45 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
               value={historyFilters.user}
               onChange={e => setHistoryFilters(prev => ({ ...prev, user: e.target.value }))}
               placeholder="筛选用户"
-              className="h-9 w-36 text-xs sm:w-40"
+              className="h-9 min-w-[120px] flex-1 text-xs sm:w-40 sm:flex-none"
             />
-            <Button
-              type="button"
-              variant={showAdvancedFilters || activeAdvancedFilterCount > 0 ? "secondary" : "outline"}
-              size="sm"
-              onClick={() => setShowAdvancedFilters(prev => !prev)}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              筛选
-              {activeAdvancedFilterCount > 0 && (
-                <span className="ml-0.5 rounded-full bg-primary/15 px-1.5 text-[10px] font-semibold text-primary">
-                  {activeAdvancedFilterCount}
-                </span>
-              )}
-            </Button>
-            {hasAnyFilter && (
+            <div className="flex shrink-0 items-center gap-1.5 sm:ml-auto">
               <Button
                 type="button"
-                variant="ghost"
+                variant={showAdvancedFilters || activeAdvancedFilterCount > 0 ? "secondary" : "outline"}
                 size="sm"
-                onClick={() => setHistoryFilters({ user: "", media: "", client: "", ip: "", from: "" })}
+                onClick={() => setShowAdvancedFilters(prev => !prev)}
               >
-                <X className="h-3.5 w-3.5" />
-                清空
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                筛选
+                {activeAdvancedFilterCount > 0 && (
+                  <span className="ml-0.5 rounded-full bg-primary/15 px-1.5 text-[10px] font-semibold text-primary">
+                    {activeAdvancedFilterCount}
+                  </span>
+                )}
               </Button>
-            )}
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-sm"
-              className="ml-auto shrink-0"
-              onClick={() => { void loadPlaybackSessions() }}
-              title="刷新播放历史"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </Button>
+              {hasAnyFilter && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setHistoryFilters({ user: "", media: "", client: "", ip: "", from: "" })}
+                >
+                  <X className="h-3.5 w-3.5" />
+                  清空
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                className="shrink-0"
+                onClick={() => { void loadPlaybackSessions() }}
+                title="刷新播放历史"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </Button>
+            </div>
           </div>
 
           {showAdvancedFilters && (
@@ -272,7 +274,7 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
                           <PlaybackUserAvatar userName={userName} avatarURL={user?.avatar_url} />
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="truncate text-[13px] font-medium text-foreground">{userName}</span>
+                              <span className="max-w-full truncate text-[13px] font-medium text-foreground">{userName}</span>
                               {suspected && <Badge variant="warning" className="shrink-0">疑似共享</Badge>}
                             </div>
                             <div className="text-[11px] text-muted-foreground">{toLocalDateTime(record.started_at)}</div>
@@ -292,8 +294,8 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-                        <span className="truncate">{record.device || "未知设备"} · {record.client || "未知客户端"}</span>
-                        <span className="truncate font-mono">
+                        <span className="max-w-full truncate">{record.device || "未知设备"} · {record.client || "未知客户端"}</span>
+                        <span className="max-w-full truncate font-mono">
                           {record.network || record.ip || "未知网络"}{record.location ? ` · ${record.location}` : ""}
                         </span>
                       </div>

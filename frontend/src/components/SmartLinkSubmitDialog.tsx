@@ -104,7 +104,7 @@ interface LinkInspectResponse {
   default_storage_id?: string
   default_save_path?: string
   available_downloaders: Array<{ id: string; name: string }>
-  available_storages: Array<{ id: string; supports_share: boolean; supports_offline: boolean }>
+  available_storages: Array<{ id: string; name?: string; supports_share: boolean; supports_offline: boolean }>
   warnings?: string[]
 }
 
@@ -291,7 +291,7 @@ export default function SmartLinkSubmitDialog({
       onClose={() => onOpenChange(false)}
       title="智能链接探测与提交"
       description="支持磁力链、ED2K、.torrent 直链与 115 分享文案，自动识别 TMDB 并预览三坐标选集"
-      width="max-w-2xl"
+      width="672px"
     >
       <div className="space-y-5">
         {/* Input bar */}
@@ -309,14 +309,14 @@ export default function SmartLinkSubmitDialog({
               className="w-full rounded-xl border border-input bg-background/70 px-3 py-2 text-xs font-mono leading-relaxed focus:outline-none focus:ring-2 focus:ring-primary/40"
             />
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
             <Input
               value={receiveCode}
               onChange={(e) => setReceiveCode(e.target.value)}
               placeholder="提取码（可选，115 文案自动提取）"
-              className="h-9 w-52 text-xs"
+              className="h-9 w-full sm:w-56 text-xs"
             />
-            <Button size="sm" onClick={handleInspect} disabled={inspecting} className="gap-1.5">
+            <Button size="sm" onClick={handleInspect} disabled={inspecting} className="w-full sm:w-auto shrink-0 gap-1.5">
               {inspecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
               {inspecting ? "正在探测..." : "探测解析"}
             </Button>
@@ -363,17 +363,17 @@ export default function SmartLinkSubmitDialog({
             {/* TMDB candidates */}
             {inspected.tmdb_candidates.length > 0 && (
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
-                    <Sparkles className="h-3.5 w-3.5 text-primary" />
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
                     TMDB 识别预览（点击切换匹配项）
                   </span>
-                  <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none">
+                  <label className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs cursor-pointer select-none">
                     <input
                       type="checkbox"
                       checked={createSub}
                       onChange={(e) => setCreateSub(e.target.checked)}
-                      className="rounded border-input accent-primary"
+                      className="shrink-0 rounded border-input accent-primary"
                     />
                     同时创建追更订阅
                   </label>
@@ -413,13 +413,13 @@ export default function SmartLinkSubmitDialog({
             {/* Split package alert + 3-coordinate file checklist */}
             {planItems.length > 0 && (
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-muted-foreground flex items-center gap-1.5">
-                    <FileVideo className="h-3.5 w-3.5" />
+                    <FileVideo className="h-3.5 w-3.5 shrink-0" />
                     三坐标选集计划（已选 {selectedCount} / {planItems.length}）
                   </span>
                   {inspected.episode_plan?.split_package_detected && (
-                    <Badge variant="warning" className="gap-1">
+                    <Badge variant="warning" className="shrink-0 gap-1">
                       <AlertTriangle className="h-3 w-3" />
                       检测到拆季/混包
                     </Badge>
@@ -532,7 +532,7 @@ export default function SmartLinkSubmitDialog({
                       <SelectContent>
                         {inspected.available_storages.map((st) => (
                           <SelectItem key={st.id} value={st.id}>
-                            {st.id}
+                            {st.name || st.id}
                           </SelectItem>
                         ))}
                       </SelectContent>

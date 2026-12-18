@@ -211,6 +211,7 @@ const (
 	MediaPipelineStatusSucceeded   = "succeeded"
 	MediaPipelineStatusFailed      = "failed"
 	MediaPipelineStatusNeedsReview = "needs_review"
+	MediaPipelineStatusCancelled   = "cancelled"
 )
 
 // MediaPipelineJob is the durable source of truth for one transfer-to-STRM flow.
@@ -234,6 +235,7 @@ type MediaPipelineJob struct {
 	STRMTaskIndexesJSON string     `gorm:"type:text" json:"strm_task_indexes_json"`
 	AutoOrganize        bool       `json:"auto_organize"`
 	AutoGenerateSTRM    bool       `json:"auto_generate_strm"`
+	OverwriteExisting   bool       `json:"overwrite_existing"`
 	SnapshotID          uint       `gorm:"index:idx_media_pipeline_jobs_snapshot" json:"snapshot_id"`
 	Stage               string     `gorm:"index:idx_media_pipeline_jobs_state;size:32" json:"stage"`
 	Status              string     `gorm:"index:idx_media_pipeline_jobs_state;size:32" json:"status"`

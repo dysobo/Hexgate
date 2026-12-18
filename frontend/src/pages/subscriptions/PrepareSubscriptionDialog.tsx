@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Zap } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { AdvancedSection } from "@/components/ui/advanced-section"
@@ -8,12 +8,24 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import {
-  DEFAULT_DELIVERY_ORDER,
   DEFAULT_SMART_POLICY,
+  buildSourceIdsPayload,
+  formatDefaultStorageOptionText,
+  formatStorageIdentity,
+  formatStorageOptionLabel,
   parseWaitHoursInput,
+  resolveDefaultStorageOption,
+  resolveStorageOption,
+  sortSubscriptionSources,
 } from "./constants"
-import { DeliveryOrderEditor, SeasonChipsPicker } from "./SharedControls"
-import type { PrepareSubscriptionResult, RuleSetView, SmartPolicy, StorageOption } from "./types"
+import { SeasonChipsPicker, SourceChipsPicker } from "./SharedControls"
+import type {
+  PrepareSourceOption,
+  PrepareSubscriptionResult,
+  RuleSetView,
+  SmartPolicy,
+  StorageOption,
+} from "./types"
 
 type Props = {
   open: boolean
@@ -22,6 +34,7 @@ type Props = {
   prepareData: PrepareSubscriptionResult | null
   rules: RuleSetView[]
   storages: StorageOption[]
+  availableSources?: PrepareSourceOption[]
   submitting: boolean
   onSubmit: (payload: {
     selection_mode: "smart" | "rule"
@@ -30,7 +43,7 @@ type Props = {
     seasons?: number[]
     follow_future: boolean
     target_storage_id: string
-    delivery_order: string[]
+    source_ids: string[]
     upgrade_enabled: boolean
     searchImmediately: boolean
   }) => Promise<void>
@@ -43,6 +56,7 @@ export default function PrepareSubscriptionDialog({
   prepareData,
   rules,
   storages,
+  availableSources = [],
   submitting,
   onSubmit,
 }: Props) {
@@ -53,10 +67,20 @@ export default function PrepareSubscriptionDialog({
   const [followFuture, setFollowFuture] = useState(true)
   const [upgradeEnabled, setUpgradeEnabled] = useState(true)
   const [storageId, setStorageId] = useState("")
-  const [deliveryOrder, setDeliveryOrder] = useState<string[]>(DEFAULT_DELIVERY_ORDER)
+  const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([])
+  const initializedKeyRef = useRef("")
+
+  const effectiveSources = prepareData?.available_sources ?? availableSources
+  const defaultStorage = resolveDefaultStorageOption(storages, prepareData?.default_storage_id)
 
   useEffect(() => {
-    if (!prepareData) return
+    if (!open || !prepareData) {
+      initializedKeyRef.current = ""
+      return
+    }
+    const key = `${prepareData.kind}:${prepareData.tmdb_id}`
+    if (initializedKeyRef.current === key) return
+    initializedKeyRef.current = key
     setMode("smart")
     setRuleId(prepareData.matched_rule_set_id || (rules[0]?.id ?? 0))
     setSmartPolicy({
@@ -66,19 +90,19 @@ export default function PrepareSubscriptionDialog({
     setSeasons(prepareData.seasons.map(s => s.season_number))
     setFollowFuture(prepareData.kind === "tv")
     setUpgradeEnabled(prepareData.smart_policy?.allow_upgrade ?? true)
-    setStorageId(prepareData.default_storage_id || storages[0]?.id || "")
-    setDeliveryOrder(
-      prepareData.default_delivery_order && prepareData.default_delivery_order.length > 0
-        ? [...prepareData.default_delivery_order]
-        : [...DEFAULT_DELIVERY_ORDER]
-    )
-  }, [prepareData, rules, storages])
+    const resolvedDefault = resolveDefaultStorageOption(storages, prepareData.default_storage_id)
+    setStorageId(resolvedDefault?.id || "")
+    const sourcesForInit = prepareData.available_sources ?? availableSources
+    setSelectedSourceIds(sortSubscriptionSources(sourcesForInit).map(src => src.id))
+  }, [open, prepareData, rules, storages, availableSources])
 
   const waitHours = prepareData?.kind === "movie" ? smartPolicy.movie_wait_hours : smartPolicy.episode_wait_hours
   const waitPresets = prepareData?.kind === "movie" ? [0, 6, 12] : [0, 4, 8]
+  const noSourceSelected = effectiveSources.length > 0 && selectedSourceIds.length === 0
+  const selectedStorage = storageId ? resolveStorageOption(storages, storageId) : undefined
 
   const triggerSubmit = (searchImmediately: boolean) => {
-    if (!prepareData) return
+    if (!prepareData || noSourceSelected) return
     void onSubmit({
       selection_mode: mode,
       rule_set_id: mode === "rule" && ruleId > 0 ? ruleId : undefined,
@@ -86,7 +110,7 @@ export default function PrepareSubscriptionDialog({
       seasons: prepareData.kind === "tv" ? seasons : undefined,
       follow_future: prepareData.kind === "tv" ? followFuture : false,
       target_storage_id: storageId,
-      delivery_order: deliveryOrder,
+      source_ids: buildSourceIdsPayload(effectiveSources, selectedSourceIds),
       upgrade_enabled: upgradeEnabled,
       searchImmediately,
     })
@@ -124,20 +148,37 @@ export default function PrepareSubscriptionDialog({
               />
             )}
 
+            <SourceChipsPicker
+              sources={effectiveSources}
+              selected={selectedSourceIds}
+              onChange={setSelectedSourceIds}
+              label="订阅源与优先级"
+            />
+
             <div className="space-y-1.5">
-              <Label className="text-xs">目标云盘实例</Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label className="text-xs">目标云盘实例</Label>
+                {selectedStorage && selectedStorage.id === defaultStorage?.id && (
+                  <span className="text-[10.5px] text-muted-foreground">当前为默认入云账号</span>
+                )}
+              </div>
               <select
                 className="h-9 w-full rounded-xl border border-input bg-background px-2.5 text-xs"
                 value={storageId}
                 onChange={e => setStorageId(e.target.value)}
               >
-                <option value="">默认云盘</option>
+                <option value="">{formatDefaultStorageOptionText(storages, prepareData.default_storage_id)}</option>
                 {storages.map(st => (
                   <option key={st.id} value={st.id}>
-                    {st.name} ({st.type})
+                    {formatStorageOptionLabel(st, st.id === defaultStorage?.id)}
                   </option>
                 ))}
               </select>
+              {storageId === "" && defaultStorage && (
+                <p className="text-[11px] text-muted-foreground">
+                  跟随系统默认将入云至：{formatStorageIdentity(defaultStorage)}
+                </p>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-6">
@@ -154,7 +195,7 @@ export default function PrepareSubscriptionDialog({
             </div>
 
             <AdvancedSection
-              title="选片策略与获取顺序"
+              title="选片策略"
               summary={
                 mode === "smart"
                   ? `智能 · ${smartPolicy.target_resolution} · ${smartPolicy.target_source.toUpperCase()} · 等 ${waitHours}h`
@@ -261,7 +302,7 @@ export default function PrepareSubscriptionDialog({
                           <Input
                             type="number"
                             min={0}
-                            className="h-7 w-16 text-xs"
+                            className="h-8 w-20 px-2 py-1 text-center text-xs font-mono"
                             value={waitHours}
                             onChange={e => {
                               const v = parseWaitHoursInput(e.target.value)
@@ -286,8 +327,6 @@ export default function PrepareSubscriptionDialog({
                     </div>
                   </div>
                 )}
-
-                <DeliveryOrderEditor order={deliveryOrder} onChange={setDeliveryOrder} label="获取渠道优先级（Cloud-First）" />
               </div>
             </AdvancedSection>
           </div>
@@ -298,13 +337,13 @@ export default function PrepareSubscriptionDialog({
           <Button
             variant="secondary"
             onClick={() => triggerSubmit(false)}
-            disabled={preparing || !prepareData || submitting}
+            disabled={preparing || !prepareData || submitting || noSourceSelected}
           >
             {submitting ? "创建中..." : "仅创建订阅"}
           </Button>
           <Button
             onClick={() => triggerSubmit(true)}
-            disabled={preparing || !prepareData || submitting}
+            disabled={preparing || !prepareData || submitting || noSourceSelected}
           >
             <Zap className="h-3.5 w-3.5" />
             {submitting ? "处理中..." : "创建并立即搜源"}

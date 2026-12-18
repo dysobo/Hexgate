@@ -435,6 +435,7 @@ type downloadURLCacheEntry struct {
 	createdAt   time.Time
 	expiresAt   time.Time
 	header      http.Header
+	streamMode  vfsplugin.StreamMode
 	fileName    string
 	driverName  string
 	driverType  string

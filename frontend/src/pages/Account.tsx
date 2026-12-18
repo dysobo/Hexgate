@@ -29,10 +29,12 @@ import {
 } from "@/features/account/accountUtils"
 import type { CookieTarget, CookieType, EmbyUserAccount, SignInResult } from "./account/types"
 import {
+  extract115UserID,
   formatScannedCookieName,
   getBoundEmbyUsers,
   getCookieInfoKey,
   getCookieLabel,
+  getCookieStableInfoKey,
   groupGuestCookieEntries,
   inferCookieAppLabel,
   isSlotActive,
@@ -105,13 +107,16 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
         const visible: Record<string, AccountInfoData> = {}
         ;(["main_cookies", "guest_cookies"] as CookieType[]).forEach(type => {
           merged.cookies[type].forEach((entry, index) => {
-            const key = getCookieInfoKey(type, index)
-            const info = cached[key]
-            if (entry.cookie && info) {
-              visible[key] = info
+            if (!entry.cookie?.trim()) return
+            const stableKey = getCookieStableInfoKey(entry.cookie, type, index)
+            const legacyKey = getCookieInfoKey(type, index)
+            const info = cached[stableKey] || cached[legacyKey]
+            if (stableKey && info) {
+              visible[stableKey] = info
             }
           })
         })
+        saveAccountInfoCache(visible)
         setCookieAccountInfos(visible)
         setLoaded(true)
       })
@@ -157,11 +162,12 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
   ): Promise<AccountInfoData | null> => {
     const entry = overrideEntry || config.cookies[type][index]
     const cookie = overrideCookie || entry?.cookie || ""
-    const cacheKey = getCookieInfoKey(type, index)
+    const loadingKey = getCookieInfoKey(type, index)
+    const stableKey = getCookieStableInfoKey(cookie, type, index)
     if (!entry || !entry.enabled || !cookie) return null
-    if (!force && cookieAccountInfos[cacheKey]) return cookieAccountInfos[cacheKey]
+    if (!force && stableKey && cookieAccountInfos[stableKey]) return cookieAccountInfos[stableKey]
 
-    setLoadingCookieInfo(prev => ({ ...prev, [cacheKey]: true }))
+    setLoadingCookieInfo(prev => ({ ...prev, [loadingKey]: true }))
     try {
       const res = await apiFetch("/api/115/cookie/account/info", {
         method: "POST",
@@ -172,8 +178,15 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
       })
       const data = await res.json()
       if (res.ok && !data.error) {
+        const authoritativeUID = data.user_id !== undefined && data.user_id !== null && String(data.user_id).trim() !== ""
+          ? String(data.user_id).trim()
+          : ""
+        const targetKey = authoritativeUID ? `uid:${authoritativeUID}` : stableKey
         setCookieAccountInfos(prev => {
-          const next = { ...prev, [cacheKey]: data }
+          const next = { ...prev }
+          if (targetKey) next[targetKey] = data
+          if (stableKey && stableKey !== targetKey) next[stableKey] = data
+          delete next[loadingKey]
           saveAccountInfoCache(next)
           return next
         })
@@ -184,7 +197,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
     } catch (err: unknown) {
       showMsg("error", `获取账号信息失败: ${getErrorMessage(err, "网络错误")}`)
     } finally {
-      setLoadingCookieInfo(prev => ({ ...prev, [cacheKey]: false }))
+      setLoadingCookieInfo(prev => ({ ...prev, [loadingKey]: false }))
     }
     return null
   }, [config.cookies, cookieAccountInfos, showMsg])
@@ -201,8 +214,14 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
 
   const refreshAll115Accounts = useCallback(async () => {
     const targets: Array<{ type: CookieType; index: number }> = []
-    const mainActiveIdx = config.cookies.main_cookies.findIndex(isSlotActive)
-    if (mainActiveIdx >= 0) targets.push({ type: "main_cookies", index: mainActiveIdx })
+    const seenMainUIDs = new Set<string>()
+    config.cookies.main_cookies.forEach((entry, idx) => {
+      if (!isSlotActive(entry)) return
+      const uid = extract115UserID(entry.cookie) || `slot:${idx}`
+      if (seenMainUIDs.has(uid)) return
+      seenMainUIDs.add(uid)
+      targets.push({ type: "main_cookies", index: idx })
+    })
     for (const group of guestGroups) {
       const activeSlot = group.slots.find(s => isSlotActive(s.entry))
       if (activeSlot) targets.push({ type: "guest_cookies", index: activeSlot.index })
@@ -293,10 +312,14 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
       name: formatScannedCookieName(accountName, appName) || appName,
     }
 
-    const cacheKey = getCookieInfoKey(type, targetIndex)
+    const oldStableKey = getCookieStableInfoKey(config.cookies[type][targetIndex]?.cookie, type, targetIndex)
+    const newStableKey = getCookieStableInfoKey(cookie, type, targetIndex)
+    const legacyKey = getCookieInfoKey(type, targetIndex)
     setCookieAccountInfos(prev => {
       const next = { ...prev }
-      delete next[cacheKey]
+      if (oldStableKey && oldStableKey !== newStableKey) delete next[oldStableKey]
+      if (newStableKey) delete next[newStableKey]
+      delete next[legacyKey]
       saveAccountInfoCache(next)
       return next
     })
@@ -355,18 +378,31 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
     setCookieAccountInfos(prev => {
       const next = { ...prev }
       if (index === undefined) {
-        Object.keys(next).forEach(key => {
-          if (key.startsWith(`${type}:`)) delete next[key]
+        config.cookies[type].forEach((entry, idx) => {
+          const sk = getCookieStableInfoKey(entry.cookie, type, idx)
+          if (sk) delete next[sk]
+          delete next[getCookieInfoKey(type, idx)]
         })
       } else {
+        const targetEntry = config.cookies[type][index]
+        const sk = getCookieStableInfoKey(targetEntry?.cookie, type, index)
+        const sharedByOthers = Boolean(sk) && (["main_cookies", "guest_cookies"] as CookieType[]).some(t =>
+          config.cookies[t].some((e, i) => !(t === type && i === index) && getCookieStableInfoKey(e.cookie, t, i) === sk),
+        )
+        if (sk && !sharedByOthers) delete next[sk]
         delete next[getCookieInfoKey(type, index)]
       }
       saveAccountInfoCache(next)
       return next
     })
-  }, [])
+  }, [config.cookies])
 
   const removeCookie = useCallback((type: CookieType, index: number) => {
+    const removedEntry = config.cookies[type][index]
+    const removedStableKey = getCookieStableInfoKey(removedEntry?.cookie, type, index)
+    const stillReferenced = Boolean(removedStableKey) && (["main_cookies", "guest_cookies"] as CookieType[]).some(t =>
+      config.cookies[t].some((e, i) => !(t === type && i === index) && getCookieStableInfoKey(e.cookie, t, i) === removedStableKey),
+    )
     setConfig(prev => {
       const next = structuredClone(prev)
       next.cookies[type] = next.cookies[type].filter((_, i) => i !== index)
@@ -374,16 +410,32 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
     })
     setCookieAccountInfos(prev => {
       const next = removeCookieIndexedState(prev, type, index)
+      if (removedStableKey && !stillReferenced) {
+        delete next[removedStableKey]
+      }
       saveAccountInfoCache(next)
       return next
     })
     setLoadingCookieInfo(prev => removeCookieIndexedState(prev, type, index))
     credentialsRef.current?.onCookieRemoved(type, index)
-  }, [])
+  }, [config.cookies])
 
   const removeGuestGroup = useCallback((indices: number[]) => {
     const sortedDesc = [...indices].sort((a, b) => b - a)
     const removedSet = new Set(indices)
+    const candidateKeys = new Set(
+      indices.map(idx => getCookieStableInfoKey(config.cookies.guest_cookies[idx]?.cookie, "guest_cookies", idx)).filter(Boolean),
+    )
+    const remainingKeys = new Set<string>()
+    config.cookies.main_cookies.forEach((e, i) => {
+      const k = getCookieStableInfoKey(e.cookie, "main_cookies", i)
+      if (k) remainingKeys.add(k)
+    })
+    config.cookies.guest_cookies.forEach((e, i) => {
+      if (removedSet.has(i)) return
+      const k = getCookieStableInfoKey(e.cookie, "guest_cookies", i)
+      if (k) remainingKeys.add(k)
+    })
     setConfig(prev => {
       const next = structuredClone(prev)
       next.cookies.guest_cookies = next.cookies.guest_cookies.filter((_, i) => !removedSet.has(i))
@@ -394,6 +446,9 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
       for (const idx of sortedDesc) {
         next = removeCookieIndexedState(next, "guest_cookies", idx)
       }
+      candidateKeys.forEach(k => {
+        if (!remainingKeys.has(k)) delete next[k]
+      })
       saveAccountInfoCache(next)
       return next
     })
@@ -407,7 +462,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
     for (const idx of sortedDesc) {
       credentialsRef.current?.onCookieRemoved("guest_cookies", idx)
     }
-  }, [])
+  }, [config.cookies])
 
   const updateCookie = useCallback(<K extends keyof CookieEntry,>(type: CookieType, index: number, field: K, value: CookieEntry[K]) => {
     setConfig(prev => {
@@ -546,7 +601,12 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
   )
 
   const mainInfo = useMemo(
-    () => resolveAccountInfoForIndices("main_cookies", config.cookies.main_cookies.map((_, i) => i), cookieAccountInfos),
+    () => resolveAccountInfoForIndices(
+      "main_cookies",
+      config.cookies.main_cookies.map((_, i) => i),
+      cookieAccountInfos,
+      config.cookies.main_cookies,
+    ),
     [config.cookies.main_cookies, cookieAccountInfos],
   )
 
@@ -559,10 +619,10 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
     const active = group.slots.some(s => isSlotActive(s.entry))
     if (!active) return true
     if (group.slots.some(s => !s.entry.enabled || !s.entry.cookie?.trim())) return true
-    const info = resolveAccountInfoForIndices("guest_cookies", group.indices, cookieAccountInfos)
+    const info = resolveAccountInfoForIndices("guest_cookies", group.indices, cookieAccountInfos, config.cookies.guest_cookies)
     if (info && info.total_size > 0 && (info.used_size / info.total_size) * 100 >= 85) return true
     return false
-  }, [cookieAccountInfos])
+  }, [config.cookies.guest_cookies, cookieAccountInfos])
 
   const guestIssueCount = useMemo(
     () => guestGroups.filter(isGuestGroupIssue).length,
@@ -725,7 +785,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
                     <ChevronDown className="h-3 w-3 opacity-80" />
                   </Button>
                   {addPluginMenuOpen && (
-                    <div className="absolute right-0 top-8 z-30 w-56 rounded-xl border border-border bg-card p-1.5 shadow-xl">
+                    <div className="absolute left-0 sm:left-auto sm:right-0 top-8 z-30 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-card p-1.5 shadow-xl">
                       <div className="px-2 py-1 text-[10.5px] font-semibold text-muted-foreground">选择已加载网盘驱动</div>
                       {storageMeta.availablePlugins.map(plug => (
                         <button
@@ -860,7 +920,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
                 ) : (
                   <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
                     {filteredGuestGroups.map(({ group, displayOrder }) => {
-                      const info = resolveAccountInfoForIndices("guest_cookies", group.indices, cookieAccountInfos)
+                      const info = resolveAccountInfoForIndices("guest_cookies", group.indices, cookieAccountInfos, config.cookies.guest_cookies)
                       const loading = group.indices.some(idx => Boolean(loadingCookieInfo[getCookieInfoKey("guest_cookies", idx)]))
                       return (
                         <GuestAccountCard

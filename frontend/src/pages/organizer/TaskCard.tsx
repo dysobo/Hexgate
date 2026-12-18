@@ -14,7 +14,7 @@ import { Switch } from "@/components/ui/switch"
 import SchedulePicker from "@/components/SchedulePicker"
 import RemoteFolderPicker from "@/components/RemoteFolderPicker"
 import NamingRuleBuilder from "./NamingRuleBuilder"
-import type { CloudDriverOption } from "@/lib/config"
+import { resolveCloudDriverOptionValue, type CloudDriverOption } from "@/lib/config"
 import type { LocalMetadataConfig, OrganizerStrmTask, OrganizerTask } from "./types"
 
 type TaskCardProps = {
@@ -46,8 +46,8 @@ const TaskCard = memo(function TaskCard({
 }: TaskCardProps) {
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <label className="flex cursor-pointer items-center gap-2 text-sm font-medium">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <label className="flex min-w-0 cursor-pointer items-center gap-2 whitespace-nowrap text-sm font-medium">
           <Switch checked={task.enabled} onCheckedChange={v => onUpdateTask(index, "enabled", v)} />
           启用任务
         </label>
@@ -58,6 +58,7 @@ const TaskCard = memo(function TaskCard({
             { value: "local", label: "本地整理" },
           ]}
           onChange={value => onUpdateTask(index, "task_type", value)}
+          className="shrink-0"
         />
       </div>
 
@@ -71,26 +72,32 @@ const TaskCard = memo(function TaskCard({
       </div>
 
       {task.task_type !== "local" ? (
-        <div className="space-y-1.5">
-          <Label>云存储源</Label>
-          <Select
-            value={task.driver_name?.trim() ? task.driver_name : "__default__"}
-            onValueChange={v => onUpdateTask(index, "driver_name", v === "__default__" ? "" : v)}
-          >
-            <SelectTrigger>
-              <SelectValue placeholder="自动（默认存储）" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__default__">自动（优先 115，否则默认云存储）</SelectItem>
-              {driverOptions.map(opt => (
-                <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
-              ))}
-              {task.driver_name?.trim() && !driverOptions.some(opt => opt.value === task.driver_name) && (
-                <SelectItem value={task.driver_name}>{task.driver_name}（未匹配到已启用配置）</SelectItem>
-              )}
-            </SelectContent>
-          </Select>
-        </div>
+        (() => {
+          const resolvedDriver = resolveCloudDriverOptionValue(driverOptions, task.driver_name)
+          const hasMatchedDriver = resolvedDriver !== "" && driverOptions.some(opt => opt.value === resolvedDriver)
+          return (
+            <div className="space-y-1.5">
+              <Label>云存储源</Label>
+              <Select
+                value={resolvedDriver || "__default__"}
+                onValueChange={v => onUpdateTask(index, "driver_name", v === "__default__" ? "" : v)}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="自动（默认存储）" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__default__">自动（优先 115，否则默认云存储）</SelectItem>
+                  {driverOptions.map(opt => (
+                    <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                  ))}
+                  {resolvedDriver && !hasMatchedDriver && (
+                    <SelectItem value={resolvedDriver}>{resolvedDriver}（未匹配到已启用配置）</SelectItem>
+                  )}
+                </SelectContent>
+              </Select>
+            </div>
+          )
+        })()
       ) : (
         <div className="space-y-1.5">
           <Label>本地整理方式</Label>
@@ -221,8 +228,8 @@ const TaskCard = memo(function TaskCard({
             <Switch checked={task.dry_run} onCheckedChange={v => onUpdateTask(index, "dry_run", v)} />
           </label>
           {task.task_type === "local" && (
-            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
-              <label className="flex cursor-pointer items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm">
+              <label className="flex min-w-0 cursor-pointer items-center gap-2">
                 <Switch
                   checked={Boolean(task.metadata?.enabled)}
                   onCheckedChange={v => onUpdateTaskMetadata(index, "enabled", v)}
@@ -233,6 +240,7 @@ const TaskCard = memo(function TaskCard({
                 type="button"
                 size="xs"
                 variant="outline"
+                className="shrink-0"
                 onClick={() => onOpenMetadataSettings(index)}
               >
                 <Settings className="h-3.5 w-3.5" />

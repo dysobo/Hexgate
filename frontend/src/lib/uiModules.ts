@@ -2,7 +2,6 @@ import { useEffect, useState } from "react"
 
 export type UiModulePrefs = {
   subscriptions: boolean
-  hexpool: boolean
 }
 
 const STORAGE_KEY = "hexgate:ui-modules:v1"
@@ -10,7 +9,6 @@ const CHANGE_EVENT = "hexgate:ui-modules-changed"
 
 const DEFAULT_PREFS: UiModulePrefs = {
   subscriptions: true,
-  hexpool: false,
 }
 
 export function loadUiModulePrefs(): UiModulePrefs {
@@ -21,7 +19,6 @@ export function loadUiModulePrefs(): UiModulePrefs {
     const parsed = JSON.parse(raw) as Partial<UiModulePrefs>
     return {
       subscriptions: typeof parsed.subscriptions === "boolean" ? parsed.subscriptions : DEFAULT_PREFS.subscriptions,
-      hexpool: typeof parsed.hexpool === "boolean" ? parsed.hexpool : DEFAULT_PREFS.hexpool,
     }
   } catch {
     return DEFAULT_PREFS

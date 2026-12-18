@@ -88,7 +88,7 @@ export default function ShareTransferDialog({
           <DialogTitle>分享转存</DialogTitle>
           <DialogDescription>接收网盘分享链接到指定来源目录（由具备分享转存能力的插件执行），随后自动识别整理并生成 STRM。</DialogDescription>
         </DialogHeader>
-        <div className="grid gap-4">
+        <div className="grid grid-cols-1 gap-4 [&>*]:min-w-0">
           <label className="flex items-center gap-2 text-sm"><Switch checked={shareTransfer.enabled} onCheckedChange={v => onUpdateShareTransfer("enabled", v)} />启用分享转存接口</label>
           <div className="space-y-2">
             <Label>保存到来源目录</Label>
@@ -109,9 +109,9 @@ export default function ShareTransferDialog({
               <Label>接口地址</Label>
               <span className="text-xs text-muted-foreground">GET 直接拼接参数；POST 可提交 JSON：{"{ link, key }"}</span>
             </div>
-            <div className="flex gap-2">
-              <Input readOnly value={apiPath} />
-              <Button type="button" variant="outline" size="icon-sm" onClick={copyShareTransferAPIPath} title="复制接口地址" className="bg-card hover:bg-[var(--color-surface-hover)]">
+            <div className="flex items-center gap-2">
+              <Input readOnly value={apiPath} className="min-w-0 flex-1" />
+              <Button type="button" variant="outline" size="icon" onClick={copyShareTransferAPIPath} title="复制接口地址" className="shrink-0 bg-card hover:bg-[var(--color-surface-hover)]">
                 {apiPathCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
               </Button>
             </div>

@@ -127,6 +127,8 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: E
     const paramTab = searchParams.get("tab")
     if (paramTab) {
       setExtTab(parseExtensionsTab(paramTab, initialTab))
+    } else {
+      setExtTab(initialTab)
     }
   }, [searchParams, initialTab])
 
@@ -150,19 +152,39 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: E
       options={[
         {
           value: "general",
-          label: sourceCounts ? `网盘与动漫源 (${sourceCounts.general})` : "网盘与动漫源",
+          label: (
+            <>
+              <span className="sm:hidden">网盘源{sourceCounts ? ` (${sourceCounts.general})` : ""}</span>
+              <span className="hidden sm:inline">{sourceCounts ? `网盘与动漫源 (${sourceCounts.general})` : "网盘与动漫源"}</span>
+            </>
+          ),
         },
         {
           value: "pt",
-          label: sourceCounts ? `PT 站点 (${sourceCounts.pt})` : "PT 站点",
+          label: (
+            <>
+              <span className="sm:hidden">PT{sourceCounts ? ` (${sourceCounts.pt})` : ""}</span>
+              <span className="hidden sm:inline">{sourceCounts ? `PT 站点 (${sourceCounts.pt})` : "PT 站点"}</span>
+            </>
+          ),
         },
         {
           value: "downloaders",
-          label: downloaderCount !== null ? `下载器与硬链 (${downloaderCount})` : "下载器与硬链",
+          label: (
+            <>
+              <span className="sm:hidden">下载器{downloaderCount !== null ? ` (${downloaderCount})` : ""}</span>
+              <span className="hidden sm:inline">{downloaderCount !== null ? `下载器与硬链 (${downloaderCount})` : "下载器与硬链"}</span>
+            </>
+          ),
         },
         {
           value: "hexpool",
-          label: "HexPool 协作",
+          label: (
+            <>
+              <span className="sm:hidden">HexPool</span>
+              <span className="hidden sm:inline">HexPool 协作</span>
+            </>
+          ),
         },
       ]}
       className="w-fit max-w-full overflow-x-auto"
@@ -190,21 +212,6 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: E
               onCheckedChange={v => updateModulePrefs({ subscriptions: v })}
             />
           </label>
-          <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-[13.5px] font-medium text-foreground">HexPool 协作秒传</span>
-                <Badge variant={modulePrefs.hexpool ? "success" : "outline"}>
-                  {modulePrefs.hexpool ? "已显示" : "默认隐藏"}
-                </Badge>
-              </div>
-              <div className="mt-0.5 text-xs text-muted-foreground">开启后在「订阅与协作」中显示 HexPool 工作台</div>
-            </div>
-            <Switch
-              checked={modulePrefs.hexpool}
-              onCheckedChange={v => updateModulePrefs({ hexpool: v })}
-            />
-          </label>
         </div>
       </section>
 
@@ -212,7 +219,7 @@ function ExtensionsSettingsCombined({ initialTab = "general" }: { initialTab?: E
         {extTab === "hexpool" ? (
           <>
             {tabBar}
-            <HexPoolPage mode="settings" />
+            <HexPoolPage />
           </>
         ) : extTab === "downloaders" ? (
           <DownloadersPanel tabBar={tabBar} onCountChange={handleDownloaderCount} />

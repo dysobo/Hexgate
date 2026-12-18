@@ -12,6 +12,7 @@ import {
   HardDrive,
   ListChecks,
   Loader2,
+  Lock,
   RefreshCw,
   Search,
   Settings,
@@ -120,14 +121,14 @@ function formatSeasonEpBadge(item: ActiveSearchResultItem): string {
   const eps = item.parsed?.episodes || []
   if (s <= 0 && eps.length === 0) return ""
   const sStr = s > 0 ? `S${String(s).padStart(2, "0")}` : ""
-  if (item.parsed?.is_season_pack) {
-    return sStr ? `${sStr} 全季` : "全季"
+  if (eps.length > 1) {
+    return `${sStr}E${String(eps[0]).padStart(2, "0")}-E${String(eps[eps.length - 1]).padStart(2, "0")}`
   }
   if (eps.length === 1) {
     return `${sStr}E${String(eps[0]).padStart(2, "0")}`
   }
-  if (eps.length > 1) {
-    return `${sStr}E${String(eps[0]).padStart(2, "0")}-E${String(eps[eps.length - 1]).padStart(2, "0")}`
+  if (item.parsed?.is_season_pack) {
+    return sStr ? `${sStr} 全季` : "全季"
   }
   return sStr
 }
@@ -152,6 +153,8 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   const [items, setItems] = useState<ActiveSearchResultItem[]>([])
   const [sourceStats, setSourceStats] = useState<ActiveSearchSourceStat[]>([])
   const [deduplicatedCount, setDeduplicatedCount] = useState(0)
+  const [filteredOutCount, setFilteredOutCount] = useState(0)
+  const [includeUnmatched, setIncludeUnmatched] = useState(false)
   const [hasSearched, setHasSearched] = useState(false)
   const searchSeqRef = useRef(0)
 
@@ -181,6 +184,10 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   const [previewFiles, setPreviewFiles] = useState<SharePreviewFile[]>([])
   const [previewSelected, setPreviewSelected] = useState<Set<string>>(new Set())
   const [previewSubmitting, setPreviewSubmitting] = useState(false)
+  const [unlockConfirm, setUnlockConfirm] = useState<{
+    item: ActiveSearchResultItem
+    action: "share_transfer" | "share_preview" | "cloud_offline" | "downloader_submit"
+  } | null>(null)
 
   const shareCapableStorages = useMemo(
     () => (meta?.storages || []).filter(s => s.supports_share_transfer),
@@ -193,8 +200,23 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   const downloaders = useMemo(() => meta?.downloaders || [], [meta])
 
   const effectiveStorageID = useMemo(() => {
-    if (storageID && shareCapableStorages.some(s => s.id === storageID)) return storageID
-    return meta?.defaults.storage_id || shareCapableStorages[0]?.id || ""
+    const matchByIDOrAlias = (raw: string | undefined) => {
+      const target = (raw || "").trim().toLowerCase()
+      if (!target) return ""
+      const found = shareCapableStorages.find(
+        s =>
+          s.id.toLowerCase() === target ||
+          s.name.toLowerCase() === target ||
+          s.aliases?.some(alias => alias.toLowerCase() === target)
+      )
+      return found?.id || ""
+    }
+    return (
+      matchByIDOrAlias(storageID) ||
+      matchByIDOrAlias(meta?.defaults.storage_id) ||
+      shareCapableStorages[0]?.id ||
+      ""
+    )
   }, [storageID, shareCapableStorages, meta])
 
   const effectiveSavePath = useMemo(() => {
@@ -231,7 +253,8 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     seasonOverride?: string,
     metaSnapshot?: SourceSearchMeta | null,
     disabledOverride?: Set<string>,
-    hexPoolOverride?: boolean
+    hexPoolOverride?: boolean,
+    includeUnmatchedOverride?: boolean
   ) => {
     const seq = ++searchSeqRef.current
     const q = (qOverride ?? targetMedia.title).trim()
@@ -244,6 +267,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       ? activeMeta.sources.map(s => s.id).filter(id => !disabled.has(id))
       : undefined
     const wantHexPool = hexPoolOverride ?? includeHexPool
+    const wantUnmatched = includeUnmatchedOverride ?? includeUnmatched
 
     setSearching(true)
     setSearchError("")
@@ -253,9 +277,12 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           query: q,
+          original_title: targetMedia.original_title || undefined,
           source_ids: sourceIDs,
           include_hexpool: wantHexPool,
+          include_unmatched: wantUnmatched || undefined,
           tmdb_id: targetMedia.tmdb_id || 0,
+          douban_id: targetMedia.douban_id || undefined,
           kind: targetMedia.kind,
           year: targetMedia.year || 0,
           season: seasonNum > 0 ? seasonNum : undefined,
@@ -267,19 +294,21 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       setItems(Array.isArray(data.items) ? data.items : [])
       setSourceStats(Array.isArray(data.source_stats) ? data.source_stats : [])
       setDeduplicatedCount(Number(data.deduplicated) || 0)
+      setFilteredOutCount(Number(data.filtered_count) || 0)
       setHasSearched(true)
     } catch (err: unknown) {
       if (seq !== searchSeqRef.current) return
       setSearchError(getErrorMessage(err, "搜源失败"))
       setItems([])
       setSourceStats([])
+      setFilteredOutCount(0)
       setHasSearched(true)
     } finally {
       if (seq === searchSeqRef.current) {
         setSearching(false)
       }
     }
-  }, [meta, disabledSources, includeHexPool])
+  }, [meta, disabledSources, includeHexPool, includeUnmatched])
 
   // Load meta & kick off search whenever drawer opens for a media card
   useEffect(() => {
@@ -297,6 +326,9 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
     setSortBy("recommended")
     setItems([])
     setSourceStats([])
+    setDeduplicatedCount(0)
+    setFilteredOutCount(0)
+    setIncludeUnmatched(false)
     setSearchError("")
     setHasSearched(false)
     setDoneMap({})
@@ -319,7 +351,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
         if (!cancelled) setMetaLoading(false)
       }
       if (!cancelled) {
-        void runSearch(media, media.title, "", loadedMeta, new Set(), Boolean(loadedMeta?.hexpool_enabled))
+        void runSearch(media, media.title, "", loadedMeta, new Set(), Boolean(loadedMeta?.hexpool_enabled), false)
       }
     }
     void init()
@@ -346,6 +378,10 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
 
   const hasFreeItems = useMemo(() => items.some(it => it.download_factor === 0), [items])
   const hasHRItems = useMemo(() => items.some(it => it.hit_and_run === true), [items])
+  const erroredSourceStats = useMemo(
+    () => sourceStats.filter(s => Boolean(s.error)),
+    [sourceStats]
+  )
 
   const filteredItems = useMemo(() => {
     const kw = localKeyword.trim().toLowerCase()
@@ -381,6 +417,28 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       year: media.year || 0,
       season_number: media.kind === "tv" && sNum > 0 ? sNum : undefined,
     }
+  }
+
+  const applyUnlockedItemPatch = (fingerprint: string, unlockedURL?: string, receiveCode?: string) => {
+    const cleanURL = (unlockedURL || "").trim()
+    if (!cleanURL) return
+    const cleanRC = (receiveCode || "").trim()
+    const patch = (it: ActiveSearchResultItem): ActiveSearchResultItem => {
+      if (it.fingerprint !== fingerprint) return it
+      const nextActions = it.actions.includes("copy_link") ? it.actions : [...it.actions, "copy_link"]
+      return {
+        ...it,
+        download_url: cleanURL,
+        receive_code: cleanRC || it.receive_code,
+        ed2k: cleanURL.toLowerCase().startsWith("ed2k://") ? cleanURL : it.ed2k,
+        requires_unlock: false,
+        unlock_cost: 0,
+        unlocked: true,
+        actions: nextActions,
+      }
+    }
+    setItems(prev => prev.map(patch))
+    setPreviewItem(prev => (prev && prev.fingerprint === fingerprint ? patch(prev) : prev))
   }
 
   const dispatchItem = async (
@@ -422,6 +480,9 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "执行失败")
+      if (data.unlocked_url) {
+        applyUnlockedItemPatch(item.fingerprint, data.unlocked_url, data.receive_code)
+      }
       toast({ variant: "success", text: data.message || "已提交" })
       setDoneMap(prev => ({
         ...prev,
@@ -443,7 +504,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
   }
 
   const openSharePreview = async (item: ActiveSearchResultItem) => {
-    if (!item.download_url) return
+    if (!item.download_url && !item.requires_unlock && !item.payload_token) return
     setPreviewItem(item)
     setPreviewLoading(true)
     setPreviewTitle(item.title)
@@ -455,12 +516,21 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           storage_id: effectiveStorageID || undefined,
-          share_url: item.download_url,
+          share_url: item.download_url || "",
           receive_code: item.receive_code || "",
+          source_instance_id: item.source_instance_id || undefined,
+          external_id: item.external_id || undefined,
+          payload_token: item.payload_token || undefined,
         }),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "读取分享文件列表失败")
+      if (data.share_url) {
+        applyUnlockedItemPatch(item.fingerprint, data.share_url, data.receive_code)
+        if (Number(data.cost_points) > 0) {
+          toast({ variant: "success", text: `已消耗 ${data.cost_points} 积分解锁分享链接` })
+        }
+      }
       const files: SharePreviewFile[] = Array.isArray(data.files) ? data.files : []
       setPreviewTitle(data.share_title || item.title)
       setPreviewFiles(files)
@@ -474,6 +544,33 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
       setPreviewItem(null)
     } finally {
       setPreviewLoading(false)
+    }
+  }
+
+  const requestActionWithUnlockGuard = (
+    item: ActiveSearchResultItem,
+    action: "share_transfer" | "share_preview" | "cloud_offline" | "downloader_submit"
+  ) => {
+    const needsPaidUnlock = Boolean(item.requires_unlock && !item.download_url && (item.unlock_cost ?? 0) > 0)
+    if (needsPaidUnlock) {
+      setUnlockConfirm({ item, action })
+      return
+    }
+    if (action === "share_preview") {
+      void openSharePreview(item)
+    } else {
+      void dispatchItem(item, action)
+    }
+  }
+
+  const handleConfirmUnlockAction = () => {
+    if (!unlockConfirm) return
+    const { item, action } = unlockConfirm
+    setUnlockConfirm(null)
+    if (action === "share_preview") {
+      void openSharePreview(item)
+    } else {
+      void dispatchItem(item, action)
     }
   }
 
@@ -670,9 +767,55 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                           {stat.count}
                         </span>
                       )}
+                      {stat?.error && <AlertCircle className="h-3 w-3" />}
                     </button>
                   )
                 })()}
+              </div>
+            )}
+
+            {/* Inline source error details (visible on mobile without hover) */}
+            {erroredSourceStats.length > 0 && (
+              <div className="space-y-1 rounded-xl border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11.5px] text-destructive">
+                {erroredSourceStats.map(stat => (
+                  <div key={stat.source_id} className="flex items-start gap-1.5 leading-relaxed">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <div className="min-w-0 break-words">
+                      <span className="font-medium">{stat.source_name}</span>
+                      <span className="mx-1 opacity-60">·</span>
+                      <span>{stat.error}</span>
+                      {stat.latency_ms > 0 && (
+                        <span className="ml-1 text-[10.5px] opacity-70 tabular-nums">
+                          ({(stat.latency_ms / 1000).toFixed(1)}s)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Filtered unrelated items notice + toggle */}
+            {hasSearched && !searching && (filteredOutCount > 0 || includeUnmatched) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                <span>
+                  {includeUnmatched
+                    ? `已包含模糊/低相关结果（共 ${filteredOutCount} 条低相关项已置底排序）`
+                    : `已自动过滤 ${filteredOutCount} 条不相关结果`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !includeUnmatched
+                    setIncludeUnmatched(next)
+                    if (media) {
+                      void runSearch(media, queryText, seasonText, meta, disabledSources, includeHexPool, next)
+                    }
+                  }}
+                  className="font-medium text-primary hover:underline cursor-pointer"
+                >
+                  {includeUnmatched ? "恢复精准过滤" : "仍查看模糊结果"}
+                </button>
               </div>
             )}
 
@@ -680,30 +823,30 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
             {meta && (shareCapableStorages.length > 0 || downloaders.length > 0) && (
               <div className="border-t border-border/60 pt-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted-foreground">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                     {shareCapableStorages.length > 0 && (
-                      <span className="inline-flex items-center gap-1">
-                        <FolderOpen className="h-3.5 w-3.5 text-primary" />
-                        <span>115 转存：</span>
-                        <span className="font-mono text-foreground">{effectiveSavePath}</span>
+                      <span className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+                        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        <span className="shrink-0">115 转存：</span>
+                        <span className="min-w-0 break-all font-mono text-foreground">{effectiveSavePath}</span>
                         {savePathTriggersOrganize && (
-                          <Badge variant="success" className="text-[10px] px-1.5 py-0">自动整理</Badge>
+                          <Badge variant="success" className="shrink-0 text-[10px] px-1.5 py-0">自动整理</Badge>
                         )}
                       </span>
                     )}
                     {downloaders.length === 1 && (
-                      <span className="inline-flex items-center gap-1">
-                        <Download className="h-3.5 w-3.5 text-primary" />
-                        <span>下载器：</span>
-                        <span className="text-foreground">{downloaders[0].name}</span>
+                      <span className="inline-flex min-w-0 items-center gap-1">
+                        <Download className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        <span className="shrink-0">下载器：</span>
+                        <span className="truncate text-foreground">{downloaders[0].name}</span>
                       </span>
                     )}
                     {downloaders.length > 1 && (
                       <label className="inline-flex items-center gap-1.5">
-                        <Download className="h-3.5 w-3.5 text-primary" />
-                        <span>下载器：</span>
+                        <Download className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        <span className="shrink-0">下载器：</span>
                         <select
-                          className="h-6 rounded-md border border-input bg-background px-1.5 text-[11px] text-foreground"
+                          className="h-8 sm:h-6 rounded-md border border-input bg-background px-2 sm:px-1.5 text-xs sm:text-[11px] text-foreground"
                           value={effectiveDownloaderID}
                           onChange={e => persistDownloaderID(e.target.value)}
                         >
@@ -793,15 +936,15 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                     </button>
                   ))}
 
-                <div className="ml-auto flex items-center gap-1.5">
+                <div className="flex w-full items-center gap-1.5 sm:ml-auto sm:w-auto">
                   <Input
                     value={localKeyword}
                     onChange={e => setLocalKeyword(e.target.value)}
                     placeholder="结果内过滤..."
-                    className="h-7 w-28 sm:w-36 text-[11.5px]"
+                    className="h-9 sm:h-7 min-w-0 flex-1 sm:w-36 sm:flex-none text-xs sm:text-[11.5px]"
                   />
                   <select
-                    className="h-7 rounded-lg border border-input bg-card px-2 text-[11.5px]"
+                    className="h-9 sm:h-7 shrink-0 rounded-lg border border-input bg-card px-2 text-xs sm:text-[11.5px]"
                     value={sortBy}
                     onChange={e => setSortBy(e.target.value as SortBy)}
                   >
@@ -938,6 +1081,8 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                 const canOffline = item.actions.includes("cloud_offline") && offlineCapableStorages.length > 0
                 const canHexPool = item.actions.includes("hexpool_receive")
                 const canCopy = item.actions.includes("copy_link") && Boolean(item.download_url || item.ed2k)
+                const isLocked = Boolean(item.requires_unlock && !item.download_url)
+                const unlockCost = isLocked ? (item.unlock_cost || 0) : 0
 
                 return (
                   <div
@@ -983,6 +1128,20 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                           {isFree && <Badge variant="success" className="text-[10.5px]">FREE</Badge>}
                           {isHalf && <Badge variant="blue" className="text-[10.5px]">{Math.round((item.download_factor || 0) * 100)}%</Badge>}
                           {item.hit_and_run && <Badge variant="destructive" className="text-[10.5px]">H&amp;R</Badge>}
+                          {isLocked && unlockCost > 0 && (
+                            <Badge variant="warning" className="gap-0.5 text-[10.5px]">
+                              <Lock className="h-2.5 w-2.5" />
+                              需解锁 · {unlockCost} 积分
+                            </Badge>
+                          )}
+                          {isLocked && unlockCost === 0 && (
+                            <Badge variant="outline" className="text-[10.5px]">
+                              {item.unlocked ? "已解锁 · 待取链" : "免费解锁"}
+                            </Badge>
+                          )}
+                          {!isLocked && item.unlocked && (
+                            <Badge variant="success" className="text-[10.5px]">已解锁</Badge>
+                          )}
                         </div>
 
                         {/* Title & subtitle */}
@@ -1024,14 +1183,16 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                             <Button
                               size="xs"
                               disabled={busyKey === `${item.fingerprint}:share_transfer`}
-                              onClick={() => void dispatchItem(item, "share_transfer")}
+                              onClick={() => requestActionWithUnlockGuard(item, "share_transfer")}
                             >
                               {busyKey === `${item.fingerprint}:share_transfer` ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : isLocked && unlockCost > 0 ? (
+                                <Lock className="h-3 w-3" />
                               ) : (
                                 <HardDrive className="h-3 w-3" />
                               )}
-                              转存
+                              {isLocked ? (unlockCost > 0 ? `解锁转存 (-${unlockCost}分)` : "解锁转存") : "转存"}
                             </Button>
                           )}
 
@@ -1040,11 +1201,11 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                               size="xs"
                               variant="outline"
                               disabled={Boolean(busyKey)}
-                              onClick={() => void openSharePreview(item)}
-                              title="展开分享内文件列表，勾选指定文件/单集转存"
+                              onClick={() => requestActionWithUnlockGuard(item, "share_preview")}
+                              title={isLocked ? "先解锁分享链接，再展开文件列表勾选转存" : "展开分享内文件列表，勾选指定文件/单集转存"}
                             >
                               <ListChecks className="h-3 w-3" />
-                              挑文件
+                              {isLocked ? "解锁挑文件" : "挑文件"}
                             </Button>
                           )}
 
@@ -1068,14 +1229,14 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                               size="xs"
                               variant={can115Transfer ? "outline" : "default"}
                               disabled={busyKey === `${item.fingerprint}:downloader_submit`}
-                              onClick={() => void dispatchItem(item, "downloader_submit")}
+                              onClick={() => requestActionWithUnlockGuard(item, "downloader_submit")}
                             >
                               {busyKey === `${item.fingerprint}:downloader_submit` ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               ) : (
                                 <Download className="h-3 w-3" />
                               )}
-                              下载
+                              {isLocked ? (unlockCost > 0 ? `解锁下载 (-${unlockCost}分)` : "解锁下载") : "下载"}
                             </Button>
                           )}
 
@@ -1084,14 +1245,14 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                               size="xs"
                               variant={canDownload ? "outline" : "default"}
                               disabled={busyKey === `${item.fingerprint}:cloud_offline`}
-                              onClick={() => void dispatchItem(item, "cloud_offline")}
+                              onClick={() => requestActionWithUnlockGuard(item, "cloud_offline")}
                             >
                               {busyKey === `${item.fingerprint}:cloud_offline` ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               ) : (
                                 <CloudDownload className="h-3 w-3" />
                               )}
-                              115离线
+                              {isLocked ? (unlockCost > 0 ? `解锁离线 (-${unlockCost}分)` : "解锁离线") : "115离线"}
                             </Button>
                           )}
 
@@ -1242,6 +1403,39 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
             >
               {previewSubmitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <HardDrive className="h-3.5 w-3.5" />}
               转存选中 ({previewSelected.size})
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Paid Unlock Confirmation Dialog */}
+      <Dialog open={Boolean(unlockConfirm)} onOpenChange={v => { if (!v) setUnlockConfirm(null) }}>
+        <DialogContent className="max-w-md bg-card">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-1.5">
+              <Lock className="h-4 w-4 text-amber-500" />
+              确认消耗积分解锁资源
+            </DialogTitle>
+            <DialogDescription>
+              本次解锁将向来源站消耗 <span className="font-semibold text-foreground">{unlockConfirm?.item.unlock_cost ?? 0} 积分</span>。解锁成功后链接会自动缓存在本地，后续再次操作同一资源不会重复扣分。
+            </DialogDescription>
+          </DialogHeader>
+          {unlockConfirm && (
+            <div className="rounded-lg border border-border bg-background/60 p-3 text-xs space-y-1">
+              <p className="font-medium text-foreground break-words">{unlockConfirm.item.title}</p>
+              <p className="text-muted-foreground">
+                来源：{unlockConfirm.item.source_names.join(" / ")}
+                {unlockConfirm.item.size_bytes ? ` · 体积：${formatBytes(unlockConfirm.item.size_bytes)}` : ""}
+              </p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setUnlockConfirm(null)}>
+              取消
+            </Button>
+            <Button size="sm" onClick={handleConfirmUnlockAction}>
+              <Lock className="h-3.5 w-3.5" />
+              确认解锁（-{unlockConfirm?.item.unlock_cost ?? 0} 积分）
             </Button>
           </DialogFooter>
         </DialogContent>

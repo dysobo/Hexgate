@@ -895,6 +895,10 @@ func (s *Service) PollPTAttempts(ctx context.Context) (*PTPollReport, error) {
 			continue
 		}
 
+		if sub, sErr := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, att.SubscriptionID); sErr != nil || sub == nil || sub.Status == database.SubscriptionStatusPaused {
+			continue
+		}
+
 		if att.Status == database.AttemptStatusSubmitting && now.Sub(att.CreatedAt) > 10*time.Minute {
 			if att.InfoHash != "" && att.DownloaderID != "" && att.OwnedByHexgate {
 				_, _ = s.downloaders.DeleteTasks(ctx, att.DownloaderID, vfsplugin.DownloaderDeleteRequest{

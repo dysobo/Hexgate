@@ -239,7 +239,19 @@ func sameOptionalInt(a, b *int) bool {
 	return *a == *b
 }
 
-var shareTransferPostQueue = newPostShareTransferQueue(runPostShareTransferJob)
+var (
+	shareTransferPostQueueMu sync.Mutex
+	shareTransferPostQueue   *postShareTransferQueue
+)
+
+func getShareTransferPostQueue() *postShareTransferQueue {
+	shareTransferPostQueueMu.Lock()
+	defer shareTransferPostQueueMu.Unlock()
+	if shareTransferPostQueue == nil {
+		shareTransferPostQueue = newPostShareTransferQueue(runPostShareTransferJob)
+	}
+	return shareTransferPostQueue
+}
 
 func receiveShareTransferPublic(c *gin.Context) {
 	handleShareTransfer(c, true)
@@ -407,7 +419,7 @@ func runShareTransfer(ctx context.Context, req shareTransferRequest, requireAPIK
 }
 
 func enqueuePostShareTransferFlow(job postShareTransferJob) {
-	position := shareTransferPostQueue.Enqueue(job)
+	position := getShareTransferPostQueue().Enqueue(job)
 	if position > 1 && store != nil {
 		hexlog.New("info", "organizer", "share.post_queued").
 			Narrative("分享转存后续流程已进入队列等待（整理任务 %s，当前排第 %d 位）", formatLogTaskLabel(job.TaskIndex, job.Task.Name), position).
@@ -618,14 +630,36 @@ func buildShareTransferDriver(cfg *gcfg.Config, driverName string) (*dualdriver.
 }
 
 func findOrganizerTaskBySourcePath(cfg *gcfg.Config, savePath string) (int, gcfg.OrganizerTask, error) {
+	return findOrganizerTaskBySourcePathForDriver(cfg, savePath, "")
+}
+
+func findOrganizerTaskBySourcePathForDriver(cfg *gcfg.Config, savePath, driverName string) (int, gcfg.OrganizerTask, error) {
 	normalized := clean115Path(savePath)
 	if normalized == "" {
 		return -1, gcfg.OrganizerTask{}, fmt.Errorf("保存路径不能为空")
 	}
+	wantDriver := strings.TrimSpace(driverName)
+	fallbackIdx := -1
+	var fallbackTask gcfg.OrganizerTask
 	for i, task := range cfg.Organizer.Tasks {
-		if clean115Path(task.SourcePath) == normalized {
-			return i, task, nil
+		if clean115Path(task.SourcePath) != normalized {
+			continue
 		}
+		taskDriver := strings.TrimSpace(task.DriverName)
+		if wantDriver != "" {
+			if strings.EqualFold(taskDriver, wantDriver) {
+				return i, task, nil
+			}
+			if taskDriver == "" && fallbackIdx < 0 {
+				fallbackIdx = i
+				fallbackTask = task
+			}
+			continue
+		}
+		return i, task, nil
+	}
+	if fallbackIdx >= 0 {
+		return fallbackIdx, fallbackTask, nil
 	}
 	return -1, gcfg.OrganizerTask{}, fmt.Errorf("保存路径必须是识别整理任务的来源目录: %s", savePath)
 }
@@ -694,16 +728,35 @@ func is115ReceiveCode(value string) bool {
 
 func matchingStrmTaskIndexes(cfg *gcfg.Config, task gcfg.OrganizerTask) []int {
 	targets := []string{task.MovieDestPath, task.TVDestPath}
+	seen := make(map[int]bool)
 	var indexes []int
+	addIdx := func(idx int) {
+		if idx < 0 || idx >= len(cfg.Strm.Tasks) || seen[idx] {
+			return
+		}
+		if !cfg.Strm.Tasks[idx].Enabled {
+			return
+		}
+		seen[idx] = true
+		indexes = append(indexes, idx)
+	}
+	if task.StrmTaskIndex >= 0 && task.StrmTaskIndex < len(cfg.Strm.Tasks) {
+		addIdx(task.StrmTaskIndex)
+	}
+	wantDriver := strings.TrimSpace(task.DriverName)
 	for i, st := range cfg.Strm.Tasks {
 		if !st.Enabled || st.Path == "" {
+			continue
+		}
+		stDriver := strings.TrimSpace(st.DriverName)
+		if wantDriver != "" && stDriver != "" && !strings.EqualFold(wantDriver, stDriver) {
 			continue
 		}
 		strmPath := clean115Path(st.Path)
 		for _, target := range targets {
 			targetPath := clean115Path(target)
 			if strmPath == targetPath || isPathWithin(strmPath, targetPath) || isPathWithin(targetPath, strmPath) {
-				indexes = append(indexes, i)
+				addIdx(i)
 				break
 			}
 		}

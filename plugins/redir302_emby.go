@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	neturl "net/url"
@@ -156,7 +157,12 @@ func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
 		proxyReq.URL.Path = req.URL.Path
 		proxyReq.URL.RawPath = req.URL.RawPath
 		proxyReq.URL.RawQuery = req.URL.RawQuery
-		proxyReq.Host = upstreamURL.Host
+		// 智能决定转发给上游的 Host 头：
+		// - WebSocket 握手请求以及非公网 HTTPS 上游（HTTP、IP、localhost、容器名、内网后缀）保留客户端原始 Host，
+		//   避免下游校验 Host == Origin 触发 400 origin-mismatch；
+		// - 公网 HTTPS 域名上游的普通 HTTP 请求使用 upstreamURL.Host，兼容 Cloudflare / 多站点 Nginx 虚拟主机；
+		// - HTTPS 上游的 TLS SNI 始终由 proxyReq.URL.Host（upstreamURL.Host）决定。
+		proxyReq.Host = resolveEmbyProxyHost(req, upstreamURL)
 		proxyReq.Header.Del("Accept-Encoding")
 		proxyReq.Header.Del("Forwarded")
 		if clientIP != "" {
@@ -176,6 +182,63 @@ func (r *Redir302) proxyEmby(w http.ResponseWriter, req *http.Request) error {
 	}
 	proxy.ServeHTTP(w, req)
 	return proxyErr
+}
+
+func resolveEmbyProxyHost(req *http.Request, upstreamURL *neturl.URL) string {
+	if upstreamURL == nil {
+		if req != nil {
+			return req.Host
+		}
+		return ""
+	}
+	if req == nil || strings.TrimSpace(req.Host) == "" {
+		return upstreamURL.Host
+	}
+	if isWebSocketUpgradeRequest(req) || !isPublicHTTPSUpstream(upstreamURL) {
+		return req.Host
+	}
+	return upstreamURL.Host
+}
+
+func isWebSocketUpgradeRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	return headerContainsToken(req.Header, "Connection", "upgrade") &&
+		headerContainsToken(req.Header, "Upgrade", "websocket")
+}
+
+func headerContainsToken(h http.Header, key, token string) bool {
+	for _, raw := range h.Values(key) {
+		for _, part := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isPublicHTTPSUpstream(u *neturl.URL) bool {
+	if u == nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return false
+	}
+	if host == "localhost" || !strings.Contains(host, ".") {
+		return false
+	}
+	for _, suffix := range []string{".localhost", ".local", ".lan", ".internal", ".home.arpa"} {
+		if strings.HasSuffix(host, suffix) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Redir302) embyProxyHTTPTransport() *http.Transport {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import QRCode from "qrcode"
 import { Copy, ExternalLink, Lock, QrCode, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -223,6 +224,18 @@ export default function PluginAuthModal({
     }
   }
 
+  useEffect(() => {
+    if (!open || !flow) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation()
+        onCloseRef.current()
+      }
+    }
+    document.addEventListener("keydown", handleKeyDown)
+    return () => document.removeEventListener("keydown", handleKeyDown)
+  }, [flow, open])
+
   if (!open || !flow) return null
 
   const statusConfig: Record<AuthStatus, { text: string; className: string }> = {
@@ -235,7 +248,7 @@ export default function PluginAuthModal({
   }
   const badge = statusConfig[status]
 
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-[1040] flex items-center justify-center">
       <div data-ui-slot="dialog-overlay" className="absolute inset-0 bg-slate-950/42" onClick={onClose} />
       <div data-ui-slot="dialog" className="relative mx-3 w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-xl border border-border/70 bg-card shadow-xl">
@@ -318,6 +331,7 @@ export default function PluginAuthModal({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }

@@ -20,9 +20,13 @@ const (
 type Kind string
 
 const (
-	Kind115      Kind = "115"
-	KindWebDAV   Kind = "webdav"
-	KindOpenList Kind = "openlist"
+	Kind115        Kind = "115"
+	KindWebDAV     Kind = "webdav"
+	KindOpenList   Kind = "openlist"
+	Kind123Pan     Kind = "123pan"
+	KindGuangyaPan Kind = "guangyapan"
+	KindAlipan     Kind = "alipan"
+	KindCloud189   Kind = "cloud189"
 )
 
 // PluginCategory classifies an external plugin into one of Hexgate's three domains.
@@ -495,17 +499,18 @@ type StreamRequest struct {
 
 // StreamPoolConfig synchronizes pool-wide playback settings and instances from Hexgate core.
 type StreamPoolConfig struct {
-	Instances          []InstanceConfig  `json:"instances,omitempty"`
-	CacheTTLSec        int               `json:"cache_ttl_sec,omitempty"`
-	StickyTTLSec       int               `json:"sticky_ttl_sec,omitempty"`
-	TransferMode       string            `json:"transfer_mode,omitempty"`
-	InstantTransferDir string            `json:"instant_transfer_dir,omitempty"`
-	CoPlayCopy         bool              `json:"coplay_copy,omitempty"`
-	CoPlayCopyDir      string            `json:"coplay_copy_dir,omitempty"`
-	CoPlaySessionTTL   int               `json:"coplay_session_ttl,omitempty"`
-	UserKeyMap         map[string]string `json:"user_key_map,omitempty"`
-	SeedPickCodes      map[string]string `json:"seed_pick_codes,omitempty"`
-	Extra              map[string]any    `json:"extra,omitempty"`
+	Instances          []InstanceConfig    `json:"instances,omitempty"`
+	CacheTTLSec        int                 `json:"cache_ttl_sec,omitempty"`
+	StickyTTLSec       int                 `json:"sticky_ttl_sec,omitempty"`
+	TransferMode       string              `json:"transfer_mode,omitempty"`
+	InstantTransferDir string              `json:"instant_transfer_dir,omitempty"`
+	CoPlayCopy         bool                `json:"coplay_copy,omitempty"`
+	CoPlayCopyDir      string              `json:"coplay_copy_dir,omitempty"`
+	CoPlaySessionTTL   int                 `json:"coplay_session_ttl,omitempty"`
+	UserKeyMap         map[string]string   `json:"user_key_map,omitempty"`
+	UserKeyGroups      map[string][]string `json:"user_key_groups,omitempty"`
+	SeedPickCodes      map[string]string   `json:"seed_pick_codes,omitempty"`
+	Extra              map[string]any      `json:"extra,omitempty"`
 }
 
 // StreamInvalidateRequest invalidates cached stream links inside a plugin.

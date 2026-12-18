@@ -159,7 +159,7 @@ export default function CandidatesPanel({ onDispatched, onEvaluateCandidate }: P
         ) : (
           <div className="divide-y divide-border overflow-hidden rounded-xl border border-border">
             {candidates.map(c => (
-              <div key={c.id} className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-xs transition-colors hover:bg-muted/25">
+              <div key={c.id} className="flex items-start justify-between gap-2.5 px-3.5 py-2.5 text-xs transition-colors hover:bg-muted/25">
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
@@ -168,7 +168,7 @@ export default function CandidatesPanel({ onDispatched, onEvaluateCandidate }: P
                     {c.tmdb_id ? (
                       <Badge variant="teal" className="px-1.5 py-0 text-[10px]">#{c.tmdb_id}</Badge>
                     ) : null}
-                    <span className="truncate font-medium text-foreground" title={c.title}>
+                    <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] line-clamp-2 font-medium text-foreground" title={c.title}>
                       {c.title}
                     </span>
                   </div>

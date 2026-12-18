@@ -15,6 +15,7 @@ type shareTransferRequest struct {
 	Link               string `json:"link" form:"link"`
 	SavePath           string `json:"save_path" form:"save_path"`
 	Key                string `json:"key" form:"key"`
+	SubscriptionID     uint   `json:"subscription_id" form:"subscription_id"`
 	TMDBID             int    `json:"tmdb_id" form:"tmdb_id"`
 	MediaType          string `json:"media_type" form:"media_type"`
 	SeasonNumber       *int   `json:"season_number" form:"season_number"`
@@ -26,6 +27,7 @@ type shareTransferRequest struct {
 	TotalEpisodeCount  int    `json:"total_episode_count" form:"total_episode_count"`
 	Origin             string `json:"origin" form:"origin"`
 	CorrelationID      string `json:"correlation_id" form:"correlation_id"`
+	OverwriteExisting  bool   `json:"overwrite_existing" form:"overwrite_existing"`
 }
 
 func readShareTransferRequest(c *gin.Context) (shareTransferRequest, error) {
@@ -152,7 +154,13 @@ func mergeShareTransferRequest(dst *shareTransferRequest, src shareTransferReque
 	if dst.Origin == "" {
 		dst.Origin = strings.TrimSpace(src.Origin)
 	}
+	if dst.SubscriptionID == 0 {
+		dst.SubscriptionID = src.SubscriptionID
+	}
 	if dst.CorrelationID == "" {
 		dst.CorrelationID = strings.TrimSpace(src.CorrelationID)
+	}
+	if !dst.OverwriteExisting && src.OverwriteExisting {
+		dst.OverwriteExisting = true
 	}
 }

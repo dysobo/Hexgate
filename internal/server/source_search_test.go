@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -519,5 +520,165 @@ func TestActiveSourceDispatchAndPreview(t *testing.T) {
 	}
 	if delStub.lastHexPool == nil || delStub.lastHexPool.SHA1 != "deadbeef1234" {
 		t.Fatalf("unexpected hexpool receive req: %+v", delStub.lastHexPool)
+	}
+
+	// 6. Dian115 lazy-unlock share_preview and share_transfer via payload_token
+	srcStub.payloads["dian115-1"] = &vfsplugin.SourcePayloadResponse{
+		Kind:        "link",
+		URL:         "https://115cdn.com/s/sw3dian9001?password=abcd",
+		ReceiveCode: "abcd",
+		CostPoints:  8,
+	}
+	unlockTok := mintSourcePayloadToken("dian115-1", "dian115:9001:1001", "")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sources/share-preview", bytes.NewBufferString(`{
+		"source_instance_id": "dian115-1",
+		"external_id": "dian115:9001:1001",
+		"payload_token": "`+unlockTok+`"
+	}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("lazy unlock share-preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if srcStub.lastPay == nil || !srcStub.lastPay.AllowPaidUnlock || srcStub.lastPay.ExternalID != "dian115:9001:1001" {
+		t.Fatalf("expected AllowPaidUnlock=true for interactive share-preview, got %+v", srcStub.lastPay)
+	}
+	if !strings.Contains(rec.Body.String(), `"sw3dian9001"`) && !strings.Contains(rec.Body.String(), "sw3dian9001") {
+		t.Fatalf("expected unlocked share_url in preview response, got %s", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sources/dispatch", bytes.NewBufferString(`{
+		"action": "share_transfer",
+		"item": {"title":"Inception 4K","provider":"115","source_instance_id":"dian115-1","external_id":"dian115:9001:1001","payload_token":"`+unlockTok+`"}
+	}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("lazy unlock share_transfer failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if delStub.lastTransfer == nil || !strings.Contains(delStub.lastTransfer.ShareURL, "sw3dian9001") || delStub.lastTransfer.ReceiveCode != "abcd" {
+		t.Fatalf("unexpected transferred URL after lazy unlock: %+v", delStub.lastTransfer)
+	}
+}
+
+func TestActiveSourceSearchRelevanceFilteringAndOrdering(t *testing.T) {
+	cfg := &gcfg.Config{}
+	srcStub := &stubSearchSourceCatalog{
+		sources: []subscription.SourceInstanceDescriptor{
+			{ID: "tg-1", Name: "Telegram", PluginType: "tg", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
+			{ID: "pt-1", Name: "Audiences", PluginType: "pt", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
+			{ID: "dian115-1", Name: "颠影", PluginType: "dian115", Capabilities: []vfsplugin.Capability{vfsplugin.CapSourceSearch}},
+		},
+		results: map[string]*vfsplugin.SourceItemsResponse{
+			"tg-1": {
+				Items: []vfsplugin.SourceItem{
+					{
+						ExternalID:  "tg-noise-1",
+						SourceKind:  "cloud_share",
+						Provider:    "115",
+						Title:       "黑色月光 (2024) 更新至 25 集 已刮削 4K 28.2G",
+						Subtitle:    "评分: 9.0, 类型: 剧情, 语言: 广州话 / 廣州話 | 简介: 与卓慧云的斗争愈演愈烈，成风的出现...",
+						DownloadURL: "https://115cdn.com/s/sw3noise001?password=8023",
+					},
+					{
+						ExternalID:  "tg-match-1",
+						SourceKind:  "cloud_share",
+						Provider:    "115",
+						Title:       "【2026热剧】广州风云 更新至第6集 1080p",
+						DownloadURL: "https://115cdn.com/s/sw3match001?password=1234",
+					},
+				},
+			},
+			"pt-1": {
+				Items: []vfsplugin.SourceItem{
+					{
+						ExternalID: "pt-noise-1",
+						SourceKind: "torrent",
+						Provider:   "audiences",
+						Title:      "Old.Canton.Drama.2020.S01.1080p",
+						Subtitle:   "广州往事 第一季 国粤双语",
+					},
+					{
+						ExternalID: "pt-match-1",
+						SourceKind: "torrent",
+						Provider:   "audiences",
+						Title:      "Guangzhou.Storm.2026.S01E01-E06.2160p.WEB-DL.H265",
+						Subtitle:   "广州风云 第1-6集 国粤双语",
+					},
+				},
+			},
+			"dian115-1": {
+				Items: []vfsplugin.SourceItem{
+					{
+						ExternalID:     "dian115:8001:2001",
+						SourceKind:     "cloud_share",
+						Provider:       "115",
+						Category:       "tv",
+						TMDBID:         233970,
+						Title:          "广州风云 1-6集 [S01 4K H.265]",
+						RequiresUnlock: true,
+						UnlockCost:     5,
+					},
+				},
+			},
+		},
+		lastReq: map[string]vfsplugin.SourceSearchRequest{},
+	}
+
+	r := newSourceSearchTestRouter(t, &sourceSearchDeps{
+		cfg:     cfg,
+		sources: srcStub,
+	})
+
+	// 1. Default strict active search filters out unrelated TG synopsis hit and unrelated PT hit.
+	rec := httptest.NewRecorder()
+	body := `{"query":"广州风云","tmdb_id":233970,"kind":"tv","year":2026}`
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sources/search", bytes.NewBufferString(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Items         []activeSearchResultItem `json:"items"`
+		SourceStats   []activeSearchSourceStat `json:"source_stats"`
+		Total         int                      `json:"total"`
+		FilteredCount int                      `json:"filtered_count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Total != 3 || resp.FilteredCount != 2 {
+		t.Fatalf("expected total=3 filtered_count=2, got total=%d filtered=%d items=%+v", resp.Total, resp.FilteredCount, resp.Items)
+	}
+	for _, it := range resp.Items {
+		if strings.Contains(it.Title, "黑色月光") || strings.Contains(it.Subtitle, "广州往事") {
+			t.Fatalf("unrelated item leaked into filtered results: %+v", it)
+		}
+	}
+	// Exact TMDB match from dian115 should sort first.
+	if resp.Items[0].ExternalID != "dian115:8001:2001" {
+		t.Fatalf("expected exact TMDB dian115 item first, got %+v", resp.Items[0])
+	}
+
+	// 2. When include_unmatched=true, unrelated 4K 115 items are included but ranked below matched items.
+	rec2 := httptest.NewRecorder()
+	body2 := `{"query":"广州风云","tmdb_id":233970,"kind":"tv","year":2026,"include_unmatched":true}`
+	r.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/sources/search", bytes.NewBufferString(body2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 struct {
+		Items         []activeSearchResultItem `json:"items"`
+		Total         int                      `json:"total"`
+		FilteredCount int                      `json:"filtered_count"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("unmarshal2: %v", err)
+	}
+	if resp2.Total != 5 || resp2.FilteredCount != 2 {
+		t.Fatalf("expected total=5 filtered_count=2, got total=%d filtered=%d", resp2.Total, resp2.FilteredCount)
+	}
+	// First 3 items must all be the relevant ones; the 4K unrelated 115 item must not jump to #1.
+	for idx := 0; idx < 3; idx++ {
+		if resp2.Items[idx].RelevanceScore < 55 {
+			t.Fatalf("expected relevant item at index %d, got %+v", idx, resp2.Items[idx])
+		}
 	}
 }

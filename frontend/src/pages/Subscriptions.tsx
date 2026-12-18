@@ -42,12 +42,17 @@ import PrepareSubscriptionDialog from "./subscriptions/PrepareSubscriptionDialog
 import SchedulePanel from "./subscriptions/SchedulePanel"
 import StrategyAndEvalPanel, { type EvalPrefill } from "./subscriptions/StrategyAndEvalPanel"
 import SubscriptionDetailDrawer from "./subscriptions/SubscriptionDetailDrawer"
-import { TMDB_IMAGE_BASE, formatCountdown, subscriptionStatusMeta } from "./subscriptions/constants"
+import {
+  TMDB_IMAGE_BASE,
+  formatCountdown,
+  formatStorageCompactLabel,
+  subscriptionStatusMeta,
+} from "./subscriptions/constants"
 import { formatEpisodeLabel, formatShortAirDate, getLocalTodayString } from "./subscriptions/scheduleUtils"
 import type {
   DiscoverCard,
   HealthReport,
-  PinnedShare,
+  PrepareSourceOption,
   PrepareSubscriptionResult,
   ResourceCandidate,
   RuleSetView,
@@ -61,8 +66,6 @@ import type {
 } from "./subscriptions/types"
 
 type SubscriptionsPageProps = {
-  embedded?: boolean
-  hubNav?: ReactNode
   settingsAction?: ReactNode
 }
 
@@ -78,7 +81,7 @@ function parseSubsViewMode(raw: unknown): SubsViewMode | null {
   return null
 }
 
-export default function SubscriptionsPage({ embedded = false, hubNav, settingsAction }: SubscriptionsPageProps = {}) {
+export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageProps = {}) {
   const { toast } = useToast()
   const navigate = useNavigate()
 
@@ -98,6 +101,8 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
   )
   const [loading, setLoading] = useState(true)
   const [storages, setStorages] = useState<StorageOption[]>([])
+  const [defaultStorageId, setDefaultStorageId] = useState("")
+  const [availableSources, setAvailableSources] = useState<PrepareSourceOption[]>([])
   const [rules, setRules] = useState<RuleSetView[]>([])
   const [memory, setMemory] = useState<SmartMemoryView | null>(null)
   const [schedulerEnabled, setSchedulerEnabled] = useState(true)
@@ -132,7 +137,6 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
   const [activities, setActivities] = useState<SubscriptionActivity[]>([])
   const [attempts, setAttempts] = useState<SubscriptionAttempt[]>([])
   const [searchingSub, setSearchingSub] = useState(false)
-  const [watchingShare, setWatchingShare] = useState(false)
   const [grabbingWantedId, setGrabbingWantedId] = useState<number>(0)
   const [reselectingWantedId, setReselectingWantedId] = useState<number>(0)
   const [restoringDeletionId, setRestoringDeletionId] = useState<number>(0)
@@ -177,6 +181,11 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         if (typeof d?.data?.scheduler_enabled === "boolean") {
           setSchedulerEnabled(d.data.scheduler_enabled)
         }
+        const resolvedDef = String(d?.data?.resolved_default_storage_id || d?.data?.default_storage_id || "").trim()
+        setDefaultStorageId(resolvedDef)
+        if (Array.isArray(d?.data?.available_sources)) {
+          setAvailableSources(d.data.available_sources as PrepareSourceOption[])
+        }
       }
       if (storageRes.ok) {
         const d = await storageRes.json()
@@ -187,6 +196,16 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
             name: String(s.name || s.id || ""),
             type: String(s.type || "storage"),
             enabled: Boolean(s.enabled ?? true),
+            base_url: typeof s.base_url === "string" ? s.base_url : undefined,
+            root_path: typeof s.root_path === "string" ? s.root_path : undefined,
+            username: typeof s.username === "string" ? s.username : undefined,
+            uid: typeof s.uid === "string" ? s.uid : undefined,
+            cookie_count: typeof s.cookie_count === "number" ? s.cookie_count : undefined,
+            account_label: typeof s.account_label === "string" ? s.account_label : undefined,
+            is_default: Boolean(s.is_default),
+            aliases: Array.isArray(s.aliases)
+              ? s.aliases.map(item => String(item || "").trim()).filter(Boolean)
+              : undefined,
           })).filter((s: StorageOption) => s.id && s.enabled)
         )
       }
@@ -300,7 +319,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
     seasons?: number[]
     follow_future: boolean
     target_storage_id: string
-    delivery_order: string[]
+    source_ids: string[]
     upgrade_enabled: boolean
     searchImmediately: boolean
   }) => {
@@ -319,7 +338,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
           seasons: formPayload.seasons,
           follow_future: formPayload.follow_future,
           target_storage_id: formPayload.target_storage_id,
-          delivery_order: formPayload.delivery_order,
+          source_ids: formPayload.source_ids,
           upgrade_enabled: formPayload.upgrade_enabled,
         }),
       })
@@ -473,40 +492,6 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
       notify("success", dismiss ? "已忽略提示" : `已将第 ${seasonNumber} 季扩展至至少 ${floor} 集`)
       setDetail(data.subscription)
       await loadBase(true)
-    } catch (err: unknown) {
-      notify("error", getErrorMessage(err))
-    }
-  }
-
-  const handleWatchSharesNow = async (subId: number) => {
-    setWatchingShare(true)
-    try {
-      const res = await apiFetch(`/api/subscriptions/${subId}/share-watch-now`, { method: "POST" })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "固定分享追更失败")
-      notify(
-        "success",
-        `已检查 ${data.checked_shares || 0} 条分享链，增量秒存 ${data.transferred_units || 0} 单元${data.relinked_shares ? `（自动换链 ${data.relinked_shares} 条）` : ""}`
-      )
-      await Promise.all([openDetail(subId), loadBase(true)])
-    } catch (err: unknown) {
-      notify("error", getErrorMessage(err))
-    } finally {
-      setWatchingShare(false)
-    }
-  }
-
-  const handleSavePinnedShares = async (subId: number, nextShares: PinnedShare[]) => {
-    try {
-      const res = await apiFetch(`/api/subscriptions/${subId}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pinned_shares: nextShares }),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || "更新固定分享失败")
-      notify("success", "固定分享追更列表已更新")
-      await openDetail(subId)
     } catch (err: unknown) {
       notify("error", getErrorMessage(err))
     }
@@ -696,9 +681,8 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0">
           <h1 className="text-[22px] sm:text-[26px] font-bold tracking-[-0.03em] text-foreground">
-            {embedded ? "订阅与协作" : "资源订阅"}
+            资源订阅
           </h1>
-          {hubNav}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1001,12 +985,12 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                       )}
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/40 to-transparent" />
 
-                      <span className="absolute left-2 top-2 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                      <span className="absolute left-1.5 top-1.5 sm:left-2 sm:top-2 rounded-full border border-white/15 bg-black/55 px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[10px] font-semibold text-white backdrop-blur-md">
                         {item.kind === "movie" ? "电影" : "剧集"}
                       </span>
 
                       {item.emby_episode_count ? (
-                        <span className="absolute right-2 top-2 rounded-full bg-emerald-500/85 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                        <span className="absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-emerald-500/85 px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[10px] font-semibold text-white backdrop-blur-md">
                           Emby {item.emby_episode_count}集
                         </span>
                       ) : null}
@@ -1106,9 +1090,9 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
               })}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
               <Input
-                className="h-8 w-36 sm:w-44 text-xs"
+                className="h-8 min-w-0 flex-1 sm:w-44 sm:flex-none text-xs"
                 placeholder="筛选已订阅..."
                 value={localQuery}
                 onChange={e => setLocalQuery(e.target.value)}
@@ -1377,9 +1361,9 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                         {sub.title}
                       </h3>
                       <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] text-muted-foreground tabular-nums">
-                        <span className="truncate">
+                        <span className="truncate" title={formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}>
                           {sub.year > 0 ? `${sub.year} · ` : ""}
-                          {sub.target_storage_id || "默认云盘"}
+                          {formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}
                         </span>
                         <span className="shrink-0 font-medium">{donePct}%</span>
                       </div>
@@ -1419,7 +1403,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                       void openDetail(sub.id)
                     }}
                     className={cn(
-                      "group relative flex gap-3.5 overflow-hidden rounded-[18px] border bg-card p-3.5 shadow-[var(--hg-shadow-card)] transition-all duration-200 cursor-pointer hover:-translate-y-0.5 hover:border-primary/35 hover:shadow-[0_10px_28px_rgba(0,0,0,0.08),0_2px_6px_rgba(0,0,0,0.04)] dark:hover:shadow-[0_14px_36px_rgba(0,0,0,0.55),0_0_0_1px_rgba(255,255,255,0.12)]",
+                      "group relative flex gap-2.5 sm:gap-3.5 overflow-hidden rounded-[18px] border bg-card p-2.5 sm:p-3.5 shadow-[var(--hg-shadow-card)] transition-all duration-200 cursor-pointer hover:-translate-y-0.5 hover:border-primary/35 hover:shadow-[0_10px_28px_rgba(0,0,0,0.08),0_2px_6px_rgba(0,0,0,0.04)] dark:hover:shadow-[0_14px_36px_rgba(0,0,0,0.55),0_0_0_1px_rgba(255,255,255,0.12)]",
                       isSelected ? "border-primary ring-2 ring-primary/25" : "border-border"
                     )}
                   >
@@ -1431,7 +1415,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                     />
 
                     {/* Poster with Frosted Status Pill */}
-                    <div className="relative h-[118px] w-[80px] shrink-0 overflow-hidden rounded-xl bg-muted shadow-[0_6px_16px_rgba(0,0,0,0.14)]">
+                    <div className="relative h-[98px] w-[66px] sm:h-[118px] sm:w-[80px] shrink-0 overflow-hidden rounded-xl bg-muted shadow-[0_6px_16px_rgba(0,0,0,0.14)]">
                       {sub.poster_path ? (
                         <img
                           src={`${TMDB_IMAGE_BASE}${sub.poster_path}`}
@@ -1464,7 +1448,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                           <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
                             <span
                               className={cn(
-                                "inline-flex max-w-[116px] shrink-0 items-center truncate rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
+                                "inline-flex max-w-[92px] sm:max-w-[116px] shrink-0 items-center truncate rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
                                 sub.selection_mode === "rule"
                                   ? "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400"
                                   : "border-border bg-background/80 text-muted-foreground"
@@ -1474,9 +1458,9 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                             </span>
                             <span
                               className="inline-flex min-w-0 items-center truncate rounded-full border border-border bg-background/80 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground"
-                              title={`目标云盘：${sub.target_storage_id || "未指定"}`}
+                              title={`目标云盘：${formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}`}
                             >
-                              {sub.target_storage_id || "默认云盘"}
+                              {formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}
                             </span>
                           </div>
                           {sub.year > 0 && (
@@ -1571,27 +1555,27 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
                           )}
                         </div>
 
-                        <div className="flex items-center justify-between pt-0.5 text-[11px] text-muted-foreground">
-                          <div className="flex items-center gap-2.5 tabular-nums">
+                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-0.5 text-[11px] text-muted-foreground">
+                          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
                             {sub.missing_units > 0 && (
-                              <span className="inline-flex items-center gap-1">
+                              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
                                 <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                                 缺口 {sub.missing_units}
                               </span>
                             )}
                             {sub.waiting_units > 0 && (
-                              <span className="inline-flex items-center gap-1">
+                              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
                                 <span className="h-1.5 w-1.5 rounded-full bg-sky-500" />
                                 等待 {sub.waiting_units}
                               </span>
                             )}
                             {sub.missing_units === 0 && sub.waiting_units === 0 && (
-                              <span>目标已达标</span>
+                              <span className="whitespace-nowrap">目标已达标</span>
                             )}
                           </div>
 
                           <div
-                            className="flex items-center gap-0.5 opacity-85 transition-opacity sm:opacity-50 sm:group-hover:opacity-100"
+                            className="ml-auto flex shrink-0 items-center gap-0.5 opacity-85 transition-opacity sm:opacity-50 sm:group-hover:opacity-100"
                             onClick={e => e.stopPropagation()}
                           >
                             <Button
@@ -1646,6 +1630,7 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         prepareData={prepareData}
         rules={rules}
         storages={storages}
+        availableSources={availableSources}
         submitting={createSubmitting}
         onSubmit={submitCreateSubscription}
       />
@@ -1660,9 +1645,10 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         attempts={attempts}
         rules={rules}
         storages={storages}
+        defaultStorageId={defaultStorageId}
+        availableSources={availableSources}
         memory={memory}
         searchingSub={searchingSub}
-        watchingShare={watchingShare}
         grabbingWantedId={grabbingWantedId}
         reselectingWantedId={reselectingWantedId}
         restoringDeletionId={restoringDeletionId}
@@ -1671,8 +1657,6 @@ export default function SubscriptionsPage({ embedded = false, hubNav, settingsAc
         onTogglePause={togglePause}
         onRequestDelete={sub => setDeleteTarget({ id: sub.id, title: sub.title })}
         onEpisodeFloor={handleEpisodeFloor}
-        onWatchSharesNow={handleWatchSharesNow}
-        onSavePinnedShares={handleSavePinnedShares}
         onGrabWanted={handleGrabWantedNow}
         onReselectWanted={handleReselectWanted}
         onRestoreDeletion={handleRestoreUpgradeDeletion}

@@ -216,9 +216,9 @@ export function DiagnoseResultDialog({
             {result.data.checks && result.data.checks.length > 0 && (
               <div className="space-y-1.5">
                 {result.data.checks.map((chk, idx) => (
-                  <div key={idx} className="flex items-center justify-between rounded border border-border/70 px-2.5 py-1.5">
-                    <span className="font-medium">{chk.name}</span>
-                    <span className={chk.ok ? "text-emerald-600 dark:text-emerald-400" : "text-rose-500"}>
+                  <div key={idx} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded border border-border/70 px-2.5 py-1.5">
+                    <span className="shrink-0 font-medium">{chk.name}</span>
+                    <span className={chk.ok ? "min-w-0 break-all text-emerald-600 dark:text-emerald-400" : "min-w-0 break-all text-rose-500"}>
                       {chk.message || (chk.ok ? "OK" : "FAIL")}
                     </span>
                   </div>
@@ -526,7 +526,7 @@ export function TGHistoryIndexDialog({
                       type="number"
                       min="1"
                       max="200"
-                      className="h-7 w-20 text-xs"
+                      className="h-8 w-24 px-2 py-1 text-xs"
                       disabled={Boolean(data.backfill?.running)}
                       value={backfillPages}
                       onChange={e => onChangePages(e.target.value)}
@@ -544,7 +544,7 @@ export function TGHistoryIndexDialog({
                         {preset} 页
                       </Button>
                     ))}
-                    <label className="ml-auto flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground sm:ml-auto">
                       <Switch
                         checked={backfillReset}
                         disabled={Boolean(data.backfill?.running)}
@@ -626,7 +626,7 @@ export function TGHistoryIndexDialog({
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="ml-auto h-7 px-2 text-xs text-rose-500"
+                      className="h-7 px-2 text-xs text-rose-500 sm:ml-auto"
                       disabled={busy || Boolean(data.backfill?.running)}
                       onClick={onClear}
                     >

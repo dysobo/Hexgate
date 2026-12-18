@@ -107,10 +107,10 @@ export default function LifeEventsCard({
 
   return (
     <div className="glass-surface space-y-4 rounded-2xl border border-border/65 p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <Activity className="h-4 w-4 text-primary" />
+            <Activity className="h-4 w-4 shrink-0 text-primary" />
             <h2 className="text-[14.5px] font-semibold text-foreground">115 生活事件增量同步与代际防串号</h2>
             <Badge variant={status?.running ? "success" : "default"} className="text-[11px]">
               {status?.running ? "轮询运行中" : lifeCfg.enabled ? "已开启" : "未开启"}
@@ -124,7 +124,7 @@ export default function LifeEventsCard({
             监听 115 文件新增/移动/重命名/删除游标并幂等去重，大幅降低全树扫描 QPS；换绑 115 账号或变更根目录时自动推进代际号并隔离旧缓存。
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2 pt-0.5">
           <Switch
             checked={lifeCfg.enabled}
             onCheckedChange={v => onUpdateLifeEvents({ enabled: v })}
@@ -132,9 +132,9 @@ export default function LifeEventsCard({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         <div className="flex items-center justify-between gap-2 rounded-xl border border-border/60 bg-secondary/25 px-3 py-2">
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="text-xs font-medium text-foreground">空闲轮询间隔（秒）</div>
             <div className="text-[11px] text-muted-foreground">最低 5 秒，默认 15 秒</div>
           </div>
@@ -142,7 +142,7 @@ export default function LifeEventsCard({
             type="number"
             min={5}
             max={3600}
-            className="h-8 w-20 text-right font-mono text-xs"
+            className="h-9 w-24 shrink-0 px-2 py-1 text-right font-mono text-xs"
             value={lifeCfg.poll_interval_seconds}
             onChange={e => {
               const raw = Number(e.target.value)
@@ -153,7 +153,7 @@ export default function LifeEventsCard({
         </div>
 
         <div className="flex items-center justify-between gap-2 rounded-xl border border-border/60 bg-secondary/25 px-3 py-2">
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="text-xs font-medium text-foreground">异常退避（秒）</div>
             <div className="text-[11px] text-muted-foreground">接口异常后退避时长</div>
           </div>
@@ -161,7 +161,7 @@ export default function LifeEventsCard({
             type="number"
             min={10}
             max={3600}
-            className="h-8 w-20 text-right font-mono text-xs"
+            className="h-9 w-24 shrink-0 px-2 py-1 text-right font-mono text-xs"
             value={lifeCfg.error_backoff_seconds}
             onChange={e => {
               const raw = Number(e.target.value)
@@ -171,7 +171,7 @@ export default function LifeEventsCard({
           />
         </div>
 
-        <div className="flex items-center justify-end gap-2 rounded-xl border border-border/60 bg-secondary/25 px-3 py-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 rounded-xl border border-border/60 bg-secondary/25 px-3 py-2">
           <Button variant="outline" size="xs" onClick={handlePollNow} disabled={pollingNow}>
             <RefreshCw className={`h-3.5 w-3.5 ${pollingNow ? "animate-spin" : ""}`} />
             立即轮询
@@ -192,13 +192,13 @@ export default function LifeEventsCard({
         <div className="divide-y divide-border/50 overflow-hidden rounded-xl border border-border/60 bg-background/40">
           {accounts.map(acc => (
             <div key={acc.account_key} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
-              <div className="min-w-0 space-y-0.5">
+              <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-foreground">{acc.account_key}</span>
+                  <span className="font-medium text-foreground break-all">{acc.account_key}</span>
                   <Badge variant="outline" className="font-mono text-[10.5px]">
                     Gen #{acc.binding_generation}
                   </Badge>
-                  <Badge variant="default" className="font-mono text-[10.5px]">
+                  <Badge variant="default" className="max-w-full truncate font-mono text-[10.5px]">
                     游标 {acc.cursor || "待初始化"}
                   </Badge>
                   <span className="text-[11px] text-muted-foreground">
@@ -206,15 +206,16 @@ export default function LifeEventsCard({
                   </span>
                 </div>
                 <div className="text-[11px] text-muted-foreground">
-                  上次轮询：{formatTime(acc.last_poll_at)}
+                  <span>上次轮询：{formatTime(acc.last_poll_at)}</span>
                   {acc.last_error ? (
-                    <span className="ml-2 text-destructive">异常（连续 {acc.consecutive_failures} 次）：{acc.last_error}</span>
+                    <div className="mt-0.5 break-all text-destructive">异常（连续 {acc.consecutive_failures} 次）：{acc.last_error}</div>
                   ) : null}
                 </div>
               </div>
               <Button
                 variant="ghost"
                 size="xs"
+                className="shrink-0"
                 onClick={() => handleResetCursor(acc.account_key)}
                 disabled={resettingAccount === acc.account_key}
               >

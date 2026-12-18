@@ -379,11 +379,11 @@ export default function CustomSiteAdapterDialog({
               placeholder='{"format_version": 1, "id": "example-pt", "name": "Example PT", "domains": ["example.org"], "operations": ["latest", "search"], "script": "function latest(ctx) { ... }"}'
               className="font-mono text-xs"
             />
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="min-w-0 flex-1 text-[11px] text-muted-foreground">
                 导入或替换同名 ID 后将默认停用，并自动保留旧版本以便回退。
               </span>
-              <Button type="button" size="sm" disabled={importing} onClick={() => void handleImportSubmit()}>
+              <Button type="button" size="sm" className="shrink-0" disabled={importing} onClick={() => void handleImportSubmit()}>
                 {importing ? "校验并导入中..." : "校验并导入"}
               </Button>
             </div>
@@ -482,14 +482,14 @@ export default function CustomSiteAdapterDialog({
 
             {previewResult && (
               <div className="space-y-2 rounded-xl border border-border bg-muted/30 p-3 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className={previewResult.ok ? "font-medium text-emerald-500" : "font-medium text-destructive"}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className={previewResult.ok ? "min-w-0 font-medium text-emerald-500" : "min-w-0 break-words font-medium text-destructive"}>
                     {previewResult.ok
                       ? `预览成功 · ${previewResult.operation} · ${previewResult.duration_ms} ms`
                       : `执行失败：${previewResult.error}`}
                   </span>
                   {previewResult.ok && typeof previewResult.count === "number" && (
-                    <Badge variant="outline">返回 {previewResult.count} 条（上限 20）</Badge>
+                    <Badge variant="outline" className="shrink-0">返回 {previewResult.count} 条（上限 20）</Badge>
                   )}
                 </div>
                 {previewResult.ok && previewResult.profile && (
@@ -548,7 +548,7 @@ export default function CustomSiteAdapterDialog({
                     <p className="text-xs text-muted-foreground">{adapter.description}</p>
                   )}
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <span>域名：{adapter.domains.join(", ")}</span>
+                    <span className="break-all">域名：{adapter.domains.join(", ")}</span>
                     <span>·</span>
                     <span>能力：{adapter.operations.join(" / ")}</span>
                   </div>

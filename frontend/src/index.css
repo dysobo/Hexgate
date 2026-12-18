@@ -302,7 +302,7 @@
 }
 
 .mdy-page-enter {
-  animation: mdy-page-fade 0.22s var(--ease-route) both;
+  animation: mdy-page-fade 0.22s var(--ease-route) backwards;
 }
 
 /* =========================================================
@@ -311,7 +311,8 @@
 .mdy-mobile-dock-pill {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   align-items: center;
   height: 60px;
   padding: 5px 6px;

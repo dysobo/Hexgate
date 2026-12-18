@@ -92,25 +92,127 @@ func (s *Service) movieGraceDays() int {
 	return defaultMovieGraceDays
 }
 
-func (s *Service) defaultStorageID() string {
-	cfg := s.currentConfig()
+// ResolveDefaultStorageID resolves the canonical default cloud storage identifier
+// (either an enabled storage plugin instance or a logical main 115 account).
+func ResolveDefaultStorageID(cfg *gcfg.Config) string {
 	if cfg == nil {
 		return ""
 	}
 	if id := strings.TrimSpace(cfg.Subscription.DefaultStorageID); id != "" {
+		for _, inst := range cfg.Plugins.Instances {
+			if !inst.Enabled || inst.NormalizedCategory() != "storage" {
+				continue
+			}
+			instID := strings.TrimSpace(inst.ID)
+			instName := strings.TrimSpace(inst.Name)
+			if strings.EqualFold(instID, id) || strings.EqualFold(instName, id) {
+				if instID != "" {
+					return instID
+				}
+				return instName
+			}
+		}
+		if acc := cfg.FindLogicalMain115Account(id); acc != nil && strings.TrimSpace(acc.Name) != "" {
+			return strings.TrimSpace(acc.Name)
+		}
 		return id
 	}
 	for _, inst := range cfg.Plugins.Instances {
-		if inst.Enabled && (inst.Category == "" || inst.Category == "storage") {
-			return inst.ID
+		if !inst.Enabled || inst.NormalizedCategory() != "storage" {
+			continue
+		}
+		if id := strings.TrimSpace(inst.ID); id != "" {
+			return id
+		}
+		if name := strings.TrimSpace(inst.Name); name != "" {
+			return name
+		}
+	}
+	if accounts := cfg.LogicalMain115Accounts(); len(accounts) > 0 {
+		if name := strings.TrimSpace(accounts[0].Name); name != "" {
+			return name
 		}
 	}
 	for _, mc := range cfg.Cookies.MainCookies {
 		if mc.Enabled && strings.TrimSpace(mc.Name) != "" {
-			return mc.Name
+			return strings.TrimSpace(mc.Name)
 		}
 	}
 	return ""
+}
+
+func (s *Service) defaultStorageID() string {
+	return ResolveDefaultStorageID(s.currentConfig())
+}
+
+// AvailableSubscriptionSources returns all enabled subscription source options
+// (external source plugins plus HexPool rapid pool when configured and enabled).
+func (s *Service) AvailableSubscriptionSources() []PrepareSourceOption {
+	out := make([]PrepareSourceOption, 0)
+	seen := make(map[string]struct{})
+	if s.sources != nil {
+		for _, src := range s.sources.ListActiveSources() {
+			id := strings.TrimSpace(src.ID)
+			if id == "" {
+				continue
+			}
+			key := strings.ToLower(id)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			name := strings.TrimSpace(src.Name)
+			if name == "" {
+				name = id
+			}
+			caps := make([]string, 0, len(src.Capabilities))
+			for _, cap := range src.Capabilities {
+				if c := strings.TrimSpace(string(cap)); c != "" {
+					caps = append(caps, c)
+				}
+			}
+			out = append(out, PrepareSourceOption{
+				ID:           id,
+				Name:         name,
+				PluginType:   strings.ToLower(strings.TrimSpace(src.PluginType)),
+				Capabilities: caps,
+			})
+		}
+	}
+	if cfg := s.currentConfig(); cfg != nil && cfg.HexPool.Enabled &&
+		strings.TrimSpace(cfg.HexPool.PoolURL) != "" &&
+		strings.TrimSpace(cfg.HexPool.NodeToken) != "" {
+		if _, dup := seen["hexpool"]; !dup {
+			out = append(out, PrepareSourceOption{
+				ID:           "hexpool",
+				Name:         "HexPool 协作池",
+				PluginType:   "hexpool",
+				Capabilities: []string{"source_rapid_pool"},
+			})
+		}
+	}
+	return out
+}
+
+func normalizeSourceIDs(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, id := range raw {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func (s *Service) defaultDeliveryOrder() []string {
@@ -317,6 +419,7 @@ func (s *Service) PrepareSubscription(ctx context.Context, kind string, tmdbID i
 		SmartExplanation:     explain,
 		DefaultStorageID:     s.defaultStorageID(),
 		DefaultDeliveryOrder: s.defaultDeliveryOrder(),
+		AvailableSources:     s.AvailableSubscriptionSources(),
 	}
 	if matchedRule != nil {
 		res.MatchedRuleSetID = matchedRule.ID
@@ -411,7 +514,7 @@ func (s *Service) CreateSubscription(ctx context.Context, req CreateSubscription
 		DeliveryOrderJSON:   mustMarshalJSON(deliveryOrder, "[]"),
 		UpgradeEnabled:      req.UpgradeEnabled,
 		PinnedSharesJSON:    mustMarshalJSON(req.PinnedShares, "[]"),
-		SourceIDsJSON:       mustMarshalJSON(req.SourceIDs, "[]"),
+		SourceIDsJSON:       mustMarshalJSON(normalizeSourceIDs(req.SourceIDs), "[]"),
 		DownloaderID:        strings.TrimSpace(req.DownloaderID),
 		LastActivityAt:      s.now(),
 		CreatedBy:           strings.TrimSpace(req.CreatedBy),
@@ -538,8 +641,8 @@ func (s *Service) UpdateSubscription(id uint, req UpdateSubscriptionRequest) (*S
 	if req.HasPinnedShares {
 		sub.PinnedSharesJSON = mustMarshalJSON(req.PinnedShares, "[]")
 	}
-	if req.SourceIDs != nil {
-		sub.SourceIDsJSON = mustMarshalJSON(req.SourceIDs, "[]")
+	if req.HasSourceIDs || req.SourceIDs != nil {
+		sub.SourceIDsJSON = mustMarshalJSON(normalizeSourceIDs(req.SourceIDs), "[]")
 	}
 	if req.DownloaderID != nil {
 		sub.DownloaderID = strings.TrimSpace(*req.DownloaderID)
@@ -631,11 +734,17 @@ func (s *Service) SetSubscriptionPaused(id uint, paused bool) (*SubscriptionDeta
 }
 
 func (s *Service) DeleteSubscription(id uint) error {
+	if cleanup, ok := s.delivery.(SubscriptionCleanupBackend); ok && cleanup != nil {
+		cleanup.CancelSubscriptionInflight(context.Background(), id)
+	}
 	if s.store.EpisodeClaims != nil {
 		_ = s.store.EpisodeClaims.ReleaseBySubscription(s.store.DB, id)
 	}
 	if s.store.ScheduleObligations != nil {
 		_ = s.store.ScheduleObligations.DeleteBySubscription(s.store.DB, id)
+	}
+	if s.store.EpisodePlans != nil {
+		_ = s.store.EpisodePlans.DeleteBySubscription(s.store.DB, id)
 	}
 	return s.store.Subscriptions.DeleteSubscription(s.store.DB, id)
 }

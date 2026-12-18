@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -171,12 +173,28 @@ func purgeDuePendingDeletionsHandler(c *gin.Context) {
 }
 
 func runDuePendingDeletions(ctx context.Context, cfg *gcfg.Config, enforceGuard bool) (int, error) {
+	return runDuePendingDeletionsFiltered(ctx, cfg, enforceGuard, "")
+}
+
+func runDuePendingDeletionsFiltered(ctx context.Context, cfg *gcfg.Config, enforceGuard bool, onlySource string) (int, error) {
 	if store == nil {
 		return 0, nil
 	}
 	items, err := store.ListDuePendingDeletions(time.Now(), 500)
 	if err != nil || len(items) == 0 {
 		return 0, err
+	}
+	if onlySource = strings.TrimSpace(onlySource); onlySource != "" {
+		filtered := make([]database.PendingDeletion, 0, len(items))
+		for _, item := range items {
+			if strings.EqualFold(strings.TrimSpace(item.Source), onlySource) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+		if len(items) == 0 {
+			return 0, nil
+		}
 	}
 	if enforceGuard && cfg != nil {
 		var totalBytes int64
@@ -232,9 +250,96 @@ func executePendingDeletion(ctx context.Context, cfg *gcfg.Config, item *databas
 		"status":        database.PendingDeletionStatusPurged,
 		"error_message": "",
 	})
+	// Clean up associated local .strm files, PathPickCode cache, and notify Emby so no dead entries remain.
+	removedStrms := cleanupStrmAndEmbyForRemotePath(cfg, item.DriverName, item.RemotePath, item.LocalPath)
 	hexlog.New("success", "emby", "emby.recycle_purged").
-		Narrative("延迟回收已彻底清理云端文件「%s」（驱动：%s）", hexlog.PathLeaf(item.RemotePath), firstNonEmpty(item.DriverName, "默认")).
+		Narrative("延迟回收已彻底清理云端文件「%s」（驱动：%s，联动清理 STRM %d 个）", hexlog.PathLeaf(item.RemotePath), firstNonEmpty(item.DriverName, "默认"), removedStrms).
 		Group("凭据", hexlog.F("存储驱动", firstNonEmpty(item.DriverName, "默认")), hexlog.Mono("路径", item.RemotePath), hexlog.Mono("FileID", firstNonEmpty(fileID, "无"))).
 		Emit(store)
 	return nil
+}
+
+// resolveLocalStrmPathsForRemotePath maps a cloud/local media path to any matching generated .strm files.
+func resolveLocalStrmPathsForRemotePath(cfg *gcfg.Config, driverName, remotePath string) []string {
+	if cfg == nil {
+		return nil
+	}
+	cleanRemote := strings.Trim(strings.TrimSpace(strings.ReplaceAll(remotePath, "\\", "/")), "/")
+	if cleanRemote == "" {
+		return nil
+	}
+	ext := filepath.Ext(cleanRemote)
+	stemRemote := strings.TrimSuffix(cleanRemote, ext) + ".strm"
+
+	seen := make(map[string]bool)
+	var out []string
+	addPath := func(p string) {
+		p = filepath.Clean(strings.TrimSpace(p))
+		if p == "" || p == "." || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+
+	for _, task := range cfg.Strm.Tasks {
+		if strings.TrimSpace(driverName) != "" && strings.TrimSpace(task.DriverName) != "" &&
+			!strings.EqualFold(strings.TrimSpace(task.DriverName), strings.TrimSpace(driverName)) {
+			continue
+		}
+		outDir := strings.TrimSpace(task.OutputDir)
+		if outDir == "" {
+			outDir = strings.TrimSpace(cfg.Strm.OutputDir)
+		}
+		if outDir == "" {
+			continue
+		}
+		taskRoot := strings.Trim(strings.TrimSpace(strings.ReplaceAll(task.Path, "\\", "/")), "/")
+		if taskRoot != "" {
+			if strings.HasPrefix(strings.ToLower(cleanRemote), strings.ToLower(taskRoot)+"/") {
+				rel := strings.TrimPrefix(stemRemote[len(taskRoot):], "/")
+				addPath(filepath.Join(outDir, filepath.FromSlash(rel)))
+				addPath(filepath.Join(outDir, filepath.FromSlash(stemRemote)))
+			}
+		} else {
+			addPath(filepath.Join(outDir, filepath.FromSlash(stemRemote)))
+		}
+	}
+	return out
+}
+
+func cleanupStrmAndEmbyForRemotePath(cfg *gcfg.Config, driverName, remotePath, explicitLocalPaths string) int {
+	candidates := make([]string, 0, 4)
+	seen := make(map[string]bool)
+	appendCandidate := func(p string) {
+		p = filepath.Clean(strings.TrimSpace(p))
+		if p == "" || p == "." || seen[p] {
+			return
+		}
+		seen[p] = true
+		candidates = append(candidates, p)
+	}
+	for _, part := range strings.Split(explicitLocalPaths, "|") {
+		appendCandidate(part)
+	}
+	for _, p := range resolveLocalStrmPathsForRemotePath(cfg, driverName, remotePath) {
+		appendCandidate(p)
+	}
+	removed := 0
+	for _, strmPath := range candidates {
+		if !strings.EqualFold(filepath.Ext(strmPath), ".strm") {
+			continue
+		}
+		if info, err := os.Stat(strmPath); err == nil && !info.IsDir() {
+			if rmErr := os.Remove(strmPath); rmErr == nil {
+				removed++
+				notifyEmbyPathRemoved(strmPath)
+			}
+		}
+	}
+	if store != nil && store.PathPickCodes != nil && strings.TrimSpace(remotePath) != "" {
+		cleanRemote := "/" + strings.Trim(strings.TrimSpace(strings.ReplaceAll(remotePath, "\\", "/")), "/")
+		_ = store.DB.Where("path IN ?", []string{cleanRemote, strings.TrimPrefix(cleanRemote, "/")}).Delete(&database.PathPickCode{}).Error
+	}
+	return removed
 }

@@ -32,6 +32,8 @@ var cooldownDurations = []time.Duration{
 // BudgetSnapshot 描述单账号当前的请求预算与风控冷却状态。
 type BudgetSnapshot struct {
 	AccountName       string    `json:"account_name"`
+	QuotaKey          string    `json:"quota_key,omitempty"`
+	UID               string    `json:"uid,omitempty"`
 	Date              string    `json:"date"`
 	Used              int       `json:"used"`
 	DailyBudget       int       `json:"daily_budget"`
@@ -55,27 +57,78 @@ type accountBudgetState struct {
 
 var sharedAccountBudgets = struct {
 	sync.Mutex
-	items map[string]*accountBudgetState
+	items   map[string]*accountBudgetState
+	aliases map[string]string // normalized slot accountName -> canonical quotaKey (e.g. "uid:12345")
 }{
-	items: make(map[string]*accountBudgetState),
+	items:   make(map[string]*accountBudgetState),
+	aliases: make(map[string]string),
+}
+
+// RegisterAccountQuotaAlias maps a slot display name to its canonical UID-based quota key so
+// slot-addressed budget updates and queries resolve onto the shared 115 account bucket.
+func RegisterAccountQuotaAlias(accountName, quotaKey string) {
+	accountName = strings.TrimSpace(accountName)
+	quotaKey = strings.TrimSpace(quotaKey)
+	if accountName == "" || quotaKey == "" || strings.EqualFold(accountName, quotaKey) {
+		return
+	}
+	sharedAccountBudgets.Lock()
+	sharedAccountBudgets.aliases[strings.ToLower(accountName)] = quotaKey
+	// Migrate any previously set custom daily budget from the slot-named bucket onto the UID bucket.
+	if oldState := sharedAccountBudgets.items[accountName]; oldState != nil {
+		if target := sharedAccountBudgets.items[quotaKey]; target == nil {
+			oldState.mu.Lock()
+			oldState.accountName = quotaKey
+			oldState.mu.Unlock()
+			sharedAccountBudgets.items[quotaKey] = oldState
+		} else if target != oldState {
+			oldState.mu.Lock()
+			oldBudget := oldState.dailyBudget
+			oldState.mu.Unlock()
+			if oldBudget > 0 && oldBudget != DefaultDailyBudget {
+				target.mu.Lock()
+				if target.dailyBudget == DefaultDailyBudget {
+					target.dailyBudget = oldBudget
+				}
+				target.mu.Unlock()
+			}
+		}
+		delete(sharedAccountBudgets.items, accountName)
+	}
+	sharedAccountBudgets.Unlock()
+}
+
+func resolveBudgetKeyLocked(accountName string) string {
+	accountName = strings.TrimSpace(accountName)
+	if accountName == "" {
+		return "_default"
+	}
+	if canonical, ok := sharedAccountBudgets.aliases[strings.ToLower(accountName)]; ok && canonical != "" {
+		return canonical
+	}
+	return accountName
+}
+
+// ResolveAccountQuotaKey resolves a slot name or quota key to its canonical registered budget key.
+func ResolveAccountQuotaKey(accountName string) string {
+	sharedAccountBudgets.Lock()
+	defer sharedAccountBudgets.Unlock()
+	return resolveBudgetKeyLocked(accountName)
 }
 
 func getOrCreateAccountBudget(accountName string) *accountBudgetState {
-	accountName = strings.TrimSpace(accountName)
-	if accountName == "" {
-		accountName = "_default"
-	}
 	sharedAccountBudgets.Lock()
 	defer sharedAccountBudgets.Unlock()
-	if state := sharedAccountBudgets.items[accountName]; state != nil {
+	key := resolveBudgetKeyLocked(accountName)
+	if state := sharedAccountBudgets.items[key]; state != nil {
 		return state
 	}
 	state := &accountBudgetState{
-		accountName: accountName,
+		accountName: key,
 		dailyBudget: DefaultDailyBudget,
 		now:         time.Now,
 	}
-	sharedAccountBudgets.items[accountName] = state
+	sharedAccountBudgets.items[key] = state
 	return state
 }
 
@@ -205,8 +258,14 @@ func (s *accountBudgetState) snapshot() BudgetSnapshot {
 	s.rolloverLocked(now)
 	bgLimit := s.backgroundLimitLocked()
 	inCooldown := !s.cooldownUntil.IsZero() && now.Before(s.cooldownUntil)
+	uid := ""
+	if strings.HasPrefix(s.accountName, "uid:") {
+		uid = strings.TrimPrefix(s.accountName, "uid:")
+	}
 	return BudgetSnapshot{
 		AccountName:       s.accountName,
+		QuotaKey:          s.accountName,
+		UID:               uid,
 		Date:              s.dateKey,
 		Used:              s.used,
 		DailyBudget:       s.dailyBudget,

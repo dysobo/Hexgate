@@ -203,6 +203,8 @@ type ResourceCandidate struct {
 	Leechers         *int       `json:"leechers"`
 	DownloadFactor   *float64   `json:"download_factor"`
 	HitAndRun        *bool      `json:"hit_and_run"`
+	RequiresUnlock   bool       `json:"requires_unlock"`
+	UnlockCost       int        `json:"unlock_cost"`
 	PublishedAt      *time.Time `gorm:"index:idx_candidates_published" json:"published_at"`
 	ObservedAt       time.Time  `gorm:"index:idx_candidates_observed" json:"observed_at"`
 	ParsedJSON       string     `gorm:"type:text" json:"parsed_json"`

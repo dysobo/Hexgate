@@ -326,12 +326,23 @@ func open115AccountInfo(c *gin.Context) {
 
 	at, _ := resp.Data["access_token"].(string)
 	rt, _ := resp.Data["refresh_token"].(string)
+	tokenRefreshed, _ := resp.Data["token_refreshed"].(bool)
 	var expIn int64
 	if v, ok := resp.Data["expires_in"].(float64); ok {
 		expIn = int64(v)
 	}
-	if at != "" || rt != "" {
-		save115OpenTokenToConfigWithExpiry(configPath, req.AccountName, at, rt, expIn, time.Now().Unix())
+	var obtainedAt int64
+	if v, ok := resp.Data["token_obtained_at"].(float64); ok {
+		obtainedAt = int64(v)
+	}
+	tokenChanged := tokenRefreshed ||
+		(at != "" && at != req.AccessToken) ||
+		(rt != "" && rt != req.RefreshToken)
+	if tokenChanged {
+		if obtainedAt <= 0 {
+			obtainedAt = time.Now().Unix()
+		}
+		save115OpenTokenToConfigWithExpiry(configPath, req.AccountName, at, rt, expIn, obtainedAt)
 	}
 
 	hexlog.New("success", "115", "115open.account_info_ok").

@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react"
+import { createPortal } from "react-dom"
 import { apiFetch } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -205,7 +206,7 @@ export default function QRCodeModal({ open, title, usedApps, onClose, onCookieRe
   const selectedAppObj = APPS.find(a => a.value === app)
   const selectedIsUsed = Boolean(selectedAppObj && usedSet.has(selectedAppObj.label.toLowerCase()))
 
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-[1030] flex items-center justify-center">
       <div data-ui-slot="dialog-overlay" className="absolute inset-0 bg-slate-950/42 backdrop-blur-[2px]" onClick={onClose} />
       <div data-ui-slot="dialog" className="relative mx-3 w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl border border-border/80 bg-card shadow-xl">
@@ -286,6 +287,7 @@ export default function QRCodeModal({ open, title, usedApps, onClose, onCookieRe
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }

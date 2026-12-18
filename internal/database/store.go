@@ -320,6 +320,16 @@ func (s *Store) ListPendingShareTransferSnapshots(savePath string, taskIndex int
 	return s.ShareTransfers.ListPending(s.DB, savePath, taskIndex)
 }
 
+func (s *Store) ListProtectedPipelineSnapshots(savePath string, taskIndex int) ([]ShareTransferSnapshot, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	if s.ShareTransfers == nil {
+		return nil, nil
+	}
+	return s.ShareTransfers.ListProtectedPipeline(s.DB, savePath, taskIndex)
+}
+
 func (s *Store) FindPendingShareTransferSnapshot(id uint, savePath string, taskIndex int) (*ShareTransferSnapshot, error) {
 	if s.DB == nil {
 		return nil, fmt.Errorf("database not initialized")
@@ -339,6 +349,34 @@ func (s *Store) CompleteShareTransferSnapshot(id uint, filesJSON string, skipped
 		return fmt.Errorf("database not initialized")
 	}
 	return s.ShareTransfers.Complete(s.DB, id, filesJSON, skippedCount, pendingCount)
+}
+
+func (s *Store) FailShareTransferSnapshot(id uint) error {
+	if s.DB == nil || s.ShareTransfers == nil {
+		return nil
+	}
+	return s.ShareTransfers.Fail(s.DB, id)
+}
+
+func (s *Store) FailShareTransferSnapshotsByPipelineJob(jobID uint) error {
+	if s.DB == nil || s.ShareTransfers == nil {
+		return nil
+	}
+	return s.ShareTransfers.FailByPipelineJobID(s.DB, jobID)
+}
+
+func (s *Store) ResetShareTransferSnapshotForRetry(id uint) error {
+	if s.DB == nil || s.ShareTransfers == nil {
+		return nil
+	}
+	return s.ShareTransfers.ResetForRetry(s.DB, id)
+}
+
+func (s *Store) ExpireStaleShareTransferSnapshots(olderThan time.Duration) (int64, error) {
+	if s.DB == nil || s.ShareTransfers == nil {
+		return 0, nil
+	}
+	return s.ShareTransfers.ExpireStale(s.DB, olderThan)
 }
 
 func (s *Store) PrepareShareTransferSnapshot(id uint, filesJSON string, skippedCount, pendingCount int) error {
@@ -395,6 +433,20 @@ func (s *Store) ListRecoverableMediaPipelineJobs() ([]MediaPipelineJob, error) {
 		return nil, fmt.Errorf("database not initialized")
 	}
 	return s.MediaPipelineJobs.ListRecoverable(s.DB)
+}
+
+func (s *Store) ListMediaPipelineJobs(status string, subscriptionID uint, limit, offset int) ([]MediaPipelineJob, int64, error) {
+	if s.DB == nil {
+		return nil, 0, fmt.Errorf("database not initialized")
+	}
+	return s.MediaPipelineJobs.List(s.DB, status, subscriptionID, limit, offset)
+}
+
+func (s *Store) ListActiveMediaPipelineJobsBySubscription(subscriptionID uint) ([]MediaPipelineJob, error) {
+	if s.DB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	return s.MediaPipelineJobs.ListActiveBySubscription(s.DB, subscriptionID)
 }
 
 func (s *Store) MarkInterruptedMediaPipelineTransfersNeedsReview() error {

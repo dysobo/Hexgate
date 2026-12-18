@@ -26,7 +26,6 @@ import (
 
 const (
 	defaultOpen115QRClientID   = "100195135"
-	defaultOpen115CookieAppID  = "100195125"
 	authSessionRetentionWindow = 15 * time.Minute
 )
 
@@ -381,15 +380,10 @@ func (p *Plugin115) ExecutePluginAction(ctx context.Context, actionID string, pa
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "缺少 Cookie")
 		}
 		accountName := paramString(params, "account_name")
-		clientID := paramString(params, "client_id")
-		if clientID == "" {
-			clientID = defaultOpen115CookieAppID
-		}
-		d := p115open.NewDriver115Open(clientID, "", "")
+		d := &p115.Driver115{}
 		d.SetAccountName(accountName)
-		if _, err := d.LoginWithCookie(ctx, cookieStr); err != nil {
-			return nil, map115Error("cookie login with 115open", err)
-		}
+		d.InitClients(cookieStr)
+		defer d.Close()
 		info, err := d.GetAccountInfo(ctx)
 		if err != nil {
 			return nil, map115Error("get account info", err)
@@ -397,16 +391,7 @@ func (p *Plugin115) ExecutePluginAction(ctx context.Context, actionID string, pa
 		return &vfsplugin.ActionResponse{
 			OK:      true,
 			Message: "获取账号信息成功",
-			Data: map[string]any{
-				"user_name":         info.UserName,
-				"face":              info.Face,
-				"level_name":        info.LevelName,
-				"expire":            info.Expire,
-				"total_size":        info.TotalSize,
-				"used_size":         info.UsedSize,
-				"expires_in":        d.GetExpiresIn(),
-				"token_obtained_at": time.Now().Unix(),
-			},
+			Data:    nativeAccountInfoData(info),
 		}, nil
 
 	case "open_qrcode_status":
@@ -463,33 +448,11 @@ func (p *Plugin115) ExecutePluginAction(ctx context.Context, actionID string, pa
 			paramInt64(params, "token_obtained_at"),
 		)
 		d.SetAccountName(paramString(params, "account_name"))
-		if err := d.LoginCheck(); err != nil {
-			return nil, map115Error("open115 login check", err)
-		}
 		info, err := d.GetAccountInfo(ctx)
 		if err != nil {
 			return nil, map115Error("open115 account info", err)
 		}
-		data := map[string]any{
-			"user_name":  info.UserName,
-			"face":       info.Face,
-			"level_name": info.LevelName,
-			"expire":     info.Expire,
-			"total_size": info.TotalSize,
-			"used_size":  info.UsedSize,
-		}
-		if at := d.GetAccessToken(); at != "" {
-			data["access_token"] = at
-		}
-		if rt := d.GetRefreshToken(); rt != "" {
-			data["refresh_token"] = rt
-		}
-		if ei := d.GetExpiresIn(); ei > 0 {
-			data["expires_in"] = ei
-			if obtained := d.GetTokenObtainedAt(); obtained > 0 {
-				data["token_obtained_at"] = obtained
-			}
-		}
+		data := openAccountInfoData(d, info)
 		return &vfsplugin.ActionResponse{OK: true, Message: "获取 115 开放平台账号信息成功", Data: data}, nil
 
 	case "open_authorize_url":
@@ -539,9 +502,12 @@ func (p *Plugin115) ExecutePluginAction(ctx context.Context, actionID string, pa
 		filter := paramString(params, "account_name")
 		snapshots := p115.ListAccountBudgetSnapshots()
 		if filter != "" {
+			resolvedFilter := p115.ResolveAccountQuotaKey(filter)
 			filtered := make([]p115.BudgetSnapshot, 0, len(snapshots))
 			for _, s := range snapshots {
-				if strings.EqualFold(s.AccountName, filter) {
+				if strings.EqualFold(s.AccountName, filter) ||
+					strings.EqualFold(s.AccountName, resolvedFilter) ||
+					(s.UID != "" && strings.EqualFold(s.UID, filter)) {
 					filtered = append(filtered, s)
 				}
 			}
@@ -604,32 +570,14 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 		}, nil
 
 	case "account_info":
-		clientID := paramString(params, "client_id")
-		if clientID == "" {
-			clientID = defaultOpen115CookieAppID
-		}
-		d := p115open.NewDriver115Open(clientID, "", "")
-		d.SetAccountName(i.AccountName())
-		if _, err := d.LoginWithCookie(ctx, extractCookie(i.cfg)); err != nil {
-			return nil, map115Error("cookie login with 115open", err)
-		}
-		info, err := d.GetAccountInfo(ctx)
+		info, err := i.driver.GetAccountInfo(ctx)
 		if err != nil {
 			return nil, map115Error("get account info", err)
 		}
 		return &vfsplugin.ActionResponse{
 			OK:      true,
 			Message: "获取账号信息成功",
-			Data: map[string]any{
-				"user_name":         info.UserName,
-				"face":              info.Face,
-				"level_name":        info.LevelName,
-				"expire":            info.Expire,
-				"total_size":        info.TotalSize,
-				"used_size":         info.UsedSize,
-				"expires_in":        d.GetExpiresIn(),
-				"token_obtained_at": time.Now().Unix(),
-			},
+			Data:    nativeAccountInfoData(info),
 		}, nil
 
 	case "share_list":
@@ -682,13 +630,16 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 			return nil, map115Error("prepare save dir", err)
 		}
 		requestedIDs := paramStringSlice(params, "file_ids")
+		requestedNames := paramStringSlice(params, "file_names")
 		var (
 			snap    *sdkdriver.ShareSnapResp
 			fileIDs []string
 		)
 		if len(requestedIDs) > 0 {
 			fileIDs = requestedIDs
-			snap, _ = getRootShareSnap(i.driver, shareCode, receiveCode)
+			if len(requestedNames) == 0 {
+				snap, _ = getRootShareSnap(i.driver, shareCode, receiveCode)
+			}
 		} else {
 			snap, fileIDs, err = getRootShareSnapWithRetry(ctx, i.driver, shareCode, receiveCode)
 			if err != nil {
@@ -716,7 +667,7 @@ func (i *instance115) ExecuteAction(ctx context.Context, actionID string, params
 				receivedIDs = []string{receiveResp.Data.FileID}
 			}
 		}
-		topLevel := extractShareTopLevelNames(snap)
+		topLevel := resolveShareTransferTopLevel(ctx, i.driver, shareCode, receiveCode, snap, requestedIDs, requestedNames)
 		return &vfsplugin.ActionResponse{
 			OK:      true,
 			Message: "分享转存完成",
@@ -1345,6 +1296,100 @@ func extractShareTopLevelNames(snap *sdkdriver.ShareSnapResp) []string {
 	return names
 }
 
+func cleanDistinctNames(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		name := strings.TrimSpace(item)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func extractShareNamesByIDsFromSnap(snap *sdkdriver.ShareSnapResp, requestedIDs []string) ([]string, bool) {
+	if snap == nil || len(requestedIDs) == 0 {
+		return nil, false
+	}
+	want := make(map[string]bool, len(requestedIDs))
+	for _, id := range requestedIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			want[id] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil, false
+	}
+	matchedIDs := make(map[string]bool, len(want))
+	names := make([]string, 0, len(want))
+	for _, item := range snap.Data.List {
+		name := strings.TrimSpace(item.FileName)
+		if name == "" {
+			continue
+		}
+		candidates := []string{
+			strings.TrimSpace(item.FileID),
+			strings.TrimSpace(item.FileIDAlt),
+			strings.TrimSpace(string(item.ID)),
+			strings.TrimSpace(string(item.CategoryID)),
+		}
+		for _, cid := range candidates {
+			if cid != "" && want[cid] {
+				matchedIDs[cid] = true
+				names = append(names, name)
+				break
+			}
+		}
+	}
+	return cleanDistinctNames(names), len(matchedIDs) == len(want)
+}
+
+// resolveShareTransferTopLevel computes the exact top-level file/folder names that will land
+// directly inside save_path after ShareReceive. When selective child file_ids are transferred,
+// 115 places those selected items directly in save_path rather than wrapping them in the share root folder.
+func resolveShareTransferTopLevel(ctx context.Context, drv *p115.Driver115, shareCode, receiveCode string, rootSnap *sdkdriver.ShareSnapResp, requestedIDs, requestedNames []string) []string {
+	if len(requestedIDs) == 0 {
+		return extractShareTopLevelNames(rootSnap)
+	}
+	if cleaned := cleanDistinctNames(requestedNames); len(cleaned) > 0 {
+		return cleaned
+	}
+	rootMatched, allInRoot := extractShareNamesByIDsFromSnap(rootSnap, requestedIDs)
+	if allInRoot && len(rootMatched) > 0 {
+		return rootMatched
+	}
+	if drv != nil {
+		if entries, _, err := list115ShareFilesRecursive(ctx, drv, shareCode, receiveCode, 4); err == nil && len(entries) > 0 {
+			want := make(map[string]bool, len(requestedIDs))
+			for _, id := range requestedIDs {
+				if id = strings.TrimSpace(id); id != "" {
+					want[id] = true
+				}
+			}
+			var found []string
+			for _, entry := range entries {
+				if want[strings.TrimSpace(entry.ID)] {
+					found = append(found, entry.Name)
+				}
+			}
+			if cleaned := cleanDistinctNames(found); len(cleaned) > 0 {
+				return cleaned
+			}
+		}
+	}
+	if len(rootMatched) > 0 {
+		return rootMatched
+	}
+	return extractShareTopLevelNames(rootSnap)
+}
+
 type shareListEntry struct {
 	ID       string `json:"id"`
 	ParentID string `json:"parent_id,omitempty"`
@@ -1652,4 +1697,52 @@ func paramStringSlice(params map[string]any, key string) []string {
 	default:
 		return nil
 	}
+}
+
+func nativeAccountInfoData(info *p115.AccountInfoResponse) map[string]any {
+	if info == nil {
+		return map[string]any{}
+	}
+	data := map[string]any{
+		"user_id":    info.UserID,
+		"user_name":  info.UserName,
+		"face":       info.Face,
+		"level_name": info.LevelName,
+		"expire":     info.Expire,
+		"total_size": info.TotalSize,
+		"used_size":  info.UsedSize,
+	}
+	if info.SSOEnt != "" {
+		data["ssoent"] = info.SSOEnt
+	}
+	if len(info.LoginDevices) > 0 {
+		data["login_devices"] = info.LoginDevices
+	}
+	return data
+}
+
+func openAccountInfoData(d *p115open.Driver115Open, info *p115open.AccountInfoResponse) map[string]any {
+	data := map[string]any{
+		"user_id":         info.UserID,
+		"user_name":       info.UserName,
+		"face":            info.Face,
+		"level_name":      info.LevelName,
+		"expire":          info.Expire,
+		"total_size":      info.TotalSize,
+		"used_size":       info.UsedSize,
+		"token_refreshed": d.TokenRefreshed(),
+	}
+	if at := d.GetAccessToken(); at != "" {
+		data["access_token"] = at
+	}
+	if rt := d.GetRefreshToken(); rt != "" {
+		data["refresh_token"] = rt
+	}
+	if ei := d.GetExpiresIn(); ei > 0 {
+		data["expires_in"] = ei
+		if obtained := d.GetTokenObtainedAt(); obtained > 0 {
+			data["token_obtained_at"] = obtained
+		}
+	}
+	return data
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,13 +71,15 @@ type Manager struct {
 	urlFlightMu sync.Mutex
 	urlFlights  map[string]*downloadURLFlight
 
-	wsMu           sync.Mutex
-	wsCancel       context.CancelFunc
-	wsConnected    atomic.Bool
-	wsLastError    string
-	wsLastPingAt   time.Time
-	wsConnectedAt  time.Time
-	autoSyncCancel context.CancelFunc
+	wsMu             sync.Mutex
+	wsCancel         context.CancelFunc
+	wsConnected      atomic.Bool
+	wsLastError      string
+	wsLastPingAt     time.Time
+	wsConnectedAt    time.Time
+	autoSyncCancel   context.CancelFunc
+	lastScopeKey     string
+	scopeInitialized bool
 
 	syncMu                sync.Mutex
 	syncInProgress        atomic.Bool
@@ -84,7 +87,7 @@ type Manager struct {
 	lastSyncAt            time.Time
 	lastSyncError         string
 	lastSyncSummary       *PublishSyncSummary
-	dirSync               *hexpoolDirSyncState
+	dirSync               map[string]*hexpoolDirSyncState
 	fullReconcileInterval time.Duration
 
 	tasksMu sync.RWMutex
@@ -92,9 +95,11 @@ type Manager struct {
 }
 
 func NewManager(opts ManagerOptions) *Manager {
+	var fullCfg *gcfg.Config
 	cfg := gcfg.HexPoolConfig{}
 	if opts.ConfigLoader != nil {
 		if full := opts.ConfigLoader(); full != nil {
+			fullCfg = full
 			cfg = full.HexPool
 		}
 	}
@@ -121,10 +126,12 @@ func NewManager(opts ManagerOptions) *Manager {
 			cfg.EffectiveAssistMaxPerDay(),
 			cfg.EffectiveAssistMaxConcurrency(),
 		),
-		urlCache:   NewDownloadURLCache(120 * time.Second),
-		recvCache:  newReceiveDirCache(60 * time.Second),
-		urlFlights: make(map[string]*downloadURLFlight),
-		tasks:      make(map[string]*ReceiveTaskStatus),
+		urlCache:         NewDownloadURLCache(120 * time.Second),
+		recvCache:        newReceiveDirCache(60 * time.Second),
+		urlFlights:       make(map[string]*downloadURLFlight),
+		tasks:            make(map[string]*ReceiveTaskStatus),
+		lastScopeKey:     ShareScopesKey(fullCfg),
+		scopeInitialized: fullCfg != nil,
 	}
 }
 
@@ -166,7 +173,11 @@ func (m *Manager) Stop() {
 }
 
 func (m *Manager) Reload() {
-	cfg := m.currentConfig()
+	fullCfg := m.currentFullConfig()
+	cfg := gcfg.HexPoolConfig{}
+	if fullCfg != nil {
+		cfg = fullCfg.HexPool
+	}
 	m.limiter.Reconfigure(
 		cfg.EffectiveAssistMaxQPS(),
 		cfg.EffectiveAssistMaxPerHour(),
@@ -174,7 +185,11 @@ func (m *Manager) Reload() {
 		cfg.EffectiveAssistMaxConcurrency(),
 	)
 
+	newScopeKey := ShareScopesKey(fullCfg)
 	m.wsMu.Lock()
+	scopeChanged := m.scopeInitialized && newScopeKey != m.lastScopeKey
+	m.lastScopeKey = newScopeKey
+	m.scopeInitialized = true
 	if m.wsCancel != nil {
 		m.wsCancel()
 		m.wsCancel = nil
@@ -194,7 +209,7 @@ func (m *Manager) Reload() {
 
 	var syncCtx context.Context
 	intervalMin := cfg.EffectiveAutoSyncIntervalMin()
-	if intervalMin > 0 && cfg.EffectivePublishMode() != "manual" {
+	if intervalMin > 0 {
 		var syncCancel context.CancelFunc
 		syncCtx, syncCancel = context.WithCancel(context.Background())
 		m.autoSyncCancel = syncCancel
@@ -204,6 +219,9 @@ func (m *Manager) Reload() {
 	go m.runWSLoop(ctx, strings.TrimSpace(cfg.PoolURL), strings.TrimSpace(cfg.NodeToken))
 	if syncCtx != nil {
 		go m.runAutoSyncLoop(syncCtx, time.Duration(intervalMin)*time.Minute)
+	}
+	if scopeChanged {
+		m.TriggerAsyncSync()
 	}
 }
 
@@ -255,6 +273,7 @@ type StatusSnapshot struct {
 	AssistEnabled       bool                `json:"assist_enabled"`
 	AssistQuota         AssistQuotaSnapshot `json:"assist_quota"`
 	AutoSyncIntervalMin int                 `json:"auto_sync_interval_min"`
+	ShareScopes         []ShareScope        `json:"share_scopes"`
 	SyncRunning         bool                `json:"sync_running"`
 	LastSyncAt          *time.Time          `json:"last_sync_at,omitempty"`
 	LastSyncError       string              `json:"last_sync_error,omitempty"`
@@ -293,6 +312,11 @@ func (m *Manager) Status() StatusSnapshot {
 		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 		todayAssists = m.store.HexPool.CountAssistsSince(m.store.DB, dayStart)
 	}
+	fullCfg := m.currentFullConfig()
+	scopes := ResolveStrmShareScopes(fullCfg)
+	if scopes == nil {
+		scopes = []ShareScope{}
+	}
 	return StatusSnapshot{
 		Enabled:             cfg.Enabled,
 		PoolURL:             cfg.PoolURL,
@@ -307,6 +331,7 @@ func (m *Manager) Status() StatusSnapshot {
 		AssistEnabled:       cfg.AssistEnabled,
 		AssistQuota:         m.limiter.Snapshot(),
 		AutoSyncIntervalMin: cfg.EffectiveAutoSyncIntervalMin(),
+		ShareScopes:         scopes,
 		SyncRunning:         m.syncInProgress.Load(),
 		LastSyncAt:          lastSyncAt,
 		LastSyncError:       lastSyncErr,
@@ -577,9 +602,6 @@ func (m *Manager) HandleChallenge(ctx context.Context, req hexpoolproto.Challeng
 		return resp
 	}
 	driverName := strings.TrimSpace(published.DriverName)
-	if driverName == "" {
-		driverName = strings.TrimSpace(cfg.PublishDriver)
-	}
 	drv, resolvedName, err := m.driverProvider(driverName)
 	if err != nil || drv == nil {
 		resp.ErrorCode = hexpoolproto.ErrCodeInternal
@@ -786,27 +808,24 @@ func (m *Manager) pushEnabledToGateway(ctx context.Context, cfg gcfg.HexPoolConf
 	return nil
 }
 
-func (m *Manager) reconcileStalePublished(
+func (m *Manager) prunePublishedRows(
 	ctx context.Context,
 	cfg gcfg.HexPoolConfig,
-	driverScope string,
-	origins []string,
-	seenSHA1s map[string]struct{},
+	rows []database.HexPoolPublishedFile,
+	keepSHA1s map[string]struct{},
 	summary *PublishSyncSummary,
 ) error {
-	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
+	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil || len(rows) == 0 {
 		return nil
-	}
-	existing, err := m.store.HexPool.ListEnabledPublishedByOrigins(m.store.DB, driverScope, origins)
-	if err != nil {
-		return err
 	}
 	prunedSHA1s := make([]string, 0)
 	prunedSet := make(map[string]struct{})
-	for _, row := range existing {
+	for _, row := range rows {
 		shaNorm := strings.ToUpper(strings.TrimSpace(row.SHA1))
-		if _, alive := seenSHA1s[shaNorm]; alive {
-			continue
+		if keepSHA1s != nil {
+			if _, alive := keepSHA1s[shaNorm]; alive {
+				continue
+			}
 		}
 		if _, err := m.store.HexPool.SetPublishedEnabled(m.store.DB, row.ID, false); err != nil {
 			continue
@@ -840,6 +859,83 @@ func (m *Manager) reconcileStalePublished(
 	return nil
 }
 
+func (m *Manager) reconcileStalePublished(
+	ctx context.Context,
+	cfg gcfg.HexPoolConfig,
+	driverScope string,
+	origins []string,
+	seenSHA1s map[string]struct{},
+	summary *PublishSyncSummary,
+) error {
+	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
+		return nil
+	}
+	existing, err := m.store.HexPool.ListEnabledPublishedByOrigins(m.store.DB, driverScope, origins)
+	if err != nil {
+		return err
+	}
+	return m.prunePublishedRows(ctx, cfg, existing, seenSHA1s, summary)
+}
+
+func (m *Manager) reconcileRemovedDrivers(
+	ctx context.Context,
+	cfg gcfg.HexPoolConfig,
+	keepDrivers []string,
+	summary *PublishSyncSummary,
+) error {
+	if m.store == nil || m.store.DB == nil || m.store.HexPool == nil {
+		return nil
+	}
+	staleRows, err := m.store.HexPool.ListEnabledPublishedExcludingDrivers(m.store.DB, keepDrivers)
+	if err != nil {
+		return err
+	}
+	if err := m.prunePublishedRows(ctx, cfg, staleRows, nil, summary); err != nil {
+		return err
+	}
+	if m.dirSync != nil {
+		keepSet := make(map[string]struct{}, len(keepDrivers))
+		for _, dn := range keepDrivers {
+			keepSet[dn] = struct{}{}
+		}
+		for dn := range m.dirSync {
+			if _, ok := keepSet[dn]; !ok {
+				delete(m.dirSync, dn)
+			}
+		}
+	}
+	return nil
+}
+
+// TriggerAsyncSync schedules a non-blocking incremental publish sync in the background
+// when HexPool is enabled and connected to a gateway.
+func (m *Manager) TriggerAsyncSync() {
+	cfg := m.currentConfig()
+	if !cfg.Enabled || strings.TrimSpace(cfg.PoolURL) == "" || strings.TrimSpace(cfg.NodeToken) == "" {
+		return
+	}
+	if m.syncInProgress.Load() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		summary, err := m.SyncPublishedIncremental(ctx)
+		if m.logger != nil {
+			if err != nil {
+				m.logger.Warnf("[HexPool] STRM 联动同步失败: %v", err)
+			} else if summary != nil {
+				modeTag := "全量"
+				if summary.Incremental {
+					modeTag = "增量"
+				}
+				m.logger.Infof("[HexPool] STRM 联动同步完成(%s): 扫描=%d 下架失效=%d 上报网关=%d 网关移除=%d",
+					modeTag, summary.Scanned, summary.Pruned, summary.Upserted, summary.RemovedFromGateway)
+			}
+		}
+	}()
+}
+
 func (m *Manager) recordSyncStatus(summary *PublishSyncSummary, err error) {
 	m.syncStatMu.Lock()
 	defer m.syncStatMu.Unlock()
@@ -860,7 +956,7 @@ func (m *Manager) SyncPublished(ctx context.Context) (summary *PublishSyncSummar
 }
 
 // SyncPublishedIncremental attempts a 1-request incremental poll via 115 /behavior/detail
-// when in dirs mode and a recent full scan baseline exists, falling back to full flat scan when needed.
+// per active 115 STRM driver when a recent full scan baseline exists, falling back to full flat scan when needed.
 func (m *Manager) SyncPublishedIncremental(ctx context.Context) (summary *PublishSyncSummary, retErr error) {
 	return m.syncPublished(ctx, true)
 }
@@ -882,174 +978,180 @@ func (m *Manager) syncPublished(ctx context.Context, allowIncremental bool) (sum
 	if fullCfg != nil {
 		cfg = fullCfg.HexPool
 	}
-	mode := cfg.EffectivePublishMode()
 	summary = &PublishSyncSummary{}
-
 	now := time.Now().UTC()
-	switch mode {
-	case "organizer":
-		var recs []database.OrganizerRecord
-		if err := m.store.DB.Where("sha1 <> '' AND pick_code <> '' AND file_size > 0 AND (status = '' OR status = 'success') AND message <> 'dry-run'").Find(&recs).Error; err != nil {
-			return nil, err
-		}
-		seenSHA1s := make(map[string]struct{}, len(recs))
-		for _, rec := range recs {
-			shaNorm, err := hexpoolproto.ValidateSHA1(rec.SHA1)
-			if err != nil {
-				continue
-			}
-			driverName := resolveOrganizerDriverName(m.store, fullCfg, rec, cfg.PublishDriver)
-			if len(cfg.PublishDirs) > 0 && !matchesAnyDirPrefix(firstNonEmpty(rec.TargetPath, rec.CurrentPath, rec.OriginalPath), cfg.PublishDirs) {
-				continue
-			}
-			fileName := firstNonEmpty(rec.TargetName, rec.OriginalName)
-			filePath := firstNonEmpty(rec.TargetPath, rec.CurrentPath, rec.OriginalPath)
-			item := &database.HexPoolPublishedFile{
-				DriverName:    driverName,
-				SHA1:          shaNorm,
-				FileSize:      rec.FileSize,
-				FileName:      fileName,
-				FilePath:      filePath,
-				PickCode:      strings.TrimSpace(rec.PickCode),
-				MediaType:     strings.TrimSpace(rec.MediaType),
-				TMDBID:        rec.TMDBID,
-				TMDBTitle:     strings.TrimSpace(rec.TMDBTitle),
-				TMDBYear:      rec.TMDBYear,
-				Season:        rec.Season,
-				Episode:       rec.Episode,
-				Quality:       strings.TrimSpace(rec.Quality),
-				Source:        strings.TrimSpace(rec.Source),
-				VideoCodec:    strings.TrimSpace(rec.VideoCodec),
-				PublishOrigin: "organizer",
-				PublishedAt:   now,
-				Enabled:       true,
-			}
-			if err := m.store.HexPool.UpsertPublished(m.store.DB, item); err == nil {
-				summary.Scanned++
-				seenSHA1s[shaNorm] = struct{}{}
-			}
-		}
-		if err := m.reconcileStalePublished(ctx, cfg, "", []string{"organizer", ""}, seenSHA1s, summary); err != nil {
+
+	scopes := ResolveStrmShareScopes(fullCfg)
+	if len(scopes) == 0 {
+		m.resetDirSyncState()
+		if err := m.reconcileStalePublished(ctx, cfg, "", nil, map[string]struct{}{}, summary); err != nil {
 			return summary, err
 		}
+		summary.LocalEnabled = int(m.store.HexPool.CountEnabledPublished(m.store.DB))
+		return summary, nil
+	}
 
-	case "dirs":
-		validDirs := make([]string, 0, len(cfg.PublishDirs))
-		for _, d := range cfg.PublishDirs {
-			if trimmed := strings.TrimSpace(d); trimmed != "" {
-				validDirs = append(validDirs, trimmed)
+	if m.driverProvider == nil {
+		return summary, fmt.Errorf("未配置 115 驱动提供器，无法扫描 STRM 共享目录")
+	}
+
+	type driverGroup struct {
+		resolvedName string
+		drv          RapidDriver
+		paths        []string
+	}
+	type cachedDriver struct {
+		drv          RapidDriver
+		resolvedName string
+	}
+	reqCache := make(map[string]cachedDriver)
+	groupsByName := make(map[string]*driverGroup)
+
+	for _, sc := range scopes {
+		reqKey := sc.requestDriver
+		cached, ok := reqCache[reqKey]
+		if !ok {
+			drv, resolvedName, err := m.driverProvider(reqKey)
+			if err != nil {
+				return summary, fmt.Errorf("获取 115 驱动失败 (%s): %w", firstNonEmpty(sc.DriverName, "默认主 115 账号"), err)
 			}
+			if drv == nil {
+				return summary, fmt.Errorf("获取 115 驱动失败 (%s): 返回空驱动实例", firstNonEmpty(sc.DriverName, "默认主 115 账号"))
+			}
+			resolvedName = strings.TrimSpace(resolvedName)
+			if resolvedName == "" {
+				resolvedName = strings.TrimSpace(sc.DriverName)
+			}
+			cached = cachedDriver{drv: drv, resolvedName: resolvedName}
+			reqCache[reqKey] = cached
 		}
+		grp, exists := groupsByName[cached.resolvedName]
+		if !exists {
+			grp = &driverGroup{
+				resolvedName: cached.resolvedName,
+				drv:          cached.drv,
+			}
+			groupsByName[cached.resolvedName] = grp
+		}
+		grp.paths = append(grp.paths, sc.Path)
+	}
+
+	driverNames := make([]string, 0, len(groupsByName))
+	for dn := range groupsByName {
+		driverNames = append(driverNames, dn)
+	}
+	sort.Strings(driverNames)
+
+	allIncremental := len(driverNames) > 0
+	anyFullScan := false
+
+	for _, resolvedName := range driverNames {
+		grp := groupsByName[resolvedName]
+		validDirs := collapseNestedPaths(grp.paths)
 		if len(validDirs) == 0 {
-			return nil, fmt.Errorf("请先添加至少一个要共享的 115 目录，或在文件管理中直接选择文件/目录共享")
+			continue
 		}
-		seenSHA1s := make(map[string]struct{})
-		reconcileDriverScope := ""
-		truncated := false
-		if m.driverProvider == nil {
-			return summary, fmt.Errorf("未配置 115 驱动提供器，无法扫描发布目录")
-		}
-		drv, resolvedName, err := m.driverProvider(strings.TrimSpace(cfg.PublishDriver))
-		if err != nil {
-			return summary, fmt.Errorf("获取 115 驱动失败: %w", err)
-		}
-		if drv == nil {
-			return summary, fmt.Errorf("获取 115 驱动失败: 返回空驱动实例")
-		}
-		reconcileDriverScope = resolvedName
 
 		if allowIncremental {
-			handled, incErr := m.tryIncrementalDirsSync(ctx, cfg, drv, resolvedName, validDirs, now, summary)
+			handled, incErr := m.tryIncrementalDirsSync(ctx, cfg, grp.drv, resolvedName, validDirs, now, summary)
 			if handled {
-				return summary, incErr
+				if incErr != nil {
+					return summary, incErr
+				}
+				continue
 			}
 		}
+
+		allIncremental = false
+		anyFullScan = true
 
 		// Record the latest behavior cursor BEFORE scanning so concurrent mutations during
 		// the full scan are replayed on the next incremental tick instead of being lost.
 		var startCursor string
-		if poller, ok := drv.(ChangePoller); ok {
+		if poller, ok := grp.drv.(ChangePoller); ok {
 			if page, perr := poller.ListChanges(vfs.WithBackgroundPriority(ctx), ""); perr == nil && page != nil {
 				startCursor = strings.TrimSpace(page.Cursor)
 			}
 		}
 		knownDirs := make(map[string]string)
+		seenSHA1s := make(map[string]struct{})
+		driverSummary := &PublishSyncSummary{}
+		driverTruncated := false
 
 		for _, dirPath := range validDirs {
-			trunc, serr := m.scan115PathRecursive(ctx, drv, resolvedName, dirPath, "dirs", now, summary, seenSHA1s, knownDirs)
+			trunc, serr := m.scan115PathRecursive(ctx, grp.drv, resolvedName, dirPath, "strm", now, driverSummary, seenSHA1s, knownDirs)
 			if serr != nil {
+				summary.Scanned += driverSummary.Scanned
+				summary.Skipped += driverSummary.Skipped
 				return summary, serr
 			}
 			if trunc {
-				truncated = true
+				driverTruncated = true
 			}
 		}
-		summary.Truncated = truncated
+		summary.Scanned += driverSummary.Scanned
+		summary.Skipped += driverSummary.Skipped
+		if driverTruncated {
+			summary.Truncated = true
+		}
+
 		// Safety guard: only reconcile & prune stale entries when the full directory scan completed without truncation.
-		if !truncated {
-			if err := m.reconcileStalePublished(ctx, cfg, reconcileDriverScope, []string{"dirs", ""}, seenSHA1s, summary); err != nil {
+		if !driverTruncated {
+			if err := m.reconcileStalePublished(ctx, cfg, resolvedName, nil, seenSHA1s, summary); err != nil {
 				return summary, err
 			}
 			if startCursor != "" && len(knownDirs) > 0 {
-				m.dirSync = &hexpoolDirSyncState{
+				m.setDirSyncState(resolvedName, &hexpoolDirSyncState{
 					driverName:     resolvedName,
 					dirsKey:        buildPublishDirsKey(validDirs),
 					cursor:         startCursor,
 					lastFullSyncAt: now,
 					knownDirs:      knownDirs,
-				}
+				})
 			}
 		} else {
-			m.resetDirSyncState()
+			m.deleteDirSyncState(resolvedName)
 		}
 	}
 
-	if err := m.pushEnabledToGateway(ctx, cfg, summary); err != nil {
+	// Prune any enabled published entries belonging to 115 drivers that no longer have any STRM task.
+	if err := m.reconcileRemovedDrivers(ctx, cfg, driverNames, summary); err != nil {
 		return summary, err
 	}
+
+	if anyFullScan {
+		if err := m.pushEnabledToGateway(ctx, cfg, summary); err != nil {
+			return summary, err
+		}
+	} else {
+		summary.Incremental = allIncremental
+		summary.LocalEnabled = int(m.store.HexPool.CountEnabledPublished(m.store.DB))
+	}
 	return summary, nil
-}
-
-func resolveOrganizerDriverName(store *database.Store, cfg *gcfg.Config, rec database.OrganizerRecord, fallback string) string {
-	if cfg != nil && rec.TaskIndex >= 0 && rec.TaskIndex < len(cfg.Organizer.Tasks) {
-		if d := strings.TrimSpace(cfg.Organizer.Tasks[rec.TaskIndex].DriverName); d != "" {
-			return d
-		}
-	}
-	if store != nil && store.DB != nil && strings.TrimSpace(rec.PickCode) != "" {
-		var rf database.RemoteFileCache
-		if err := store.DB.Select("driver_name").Where("pick_code = ?", strings.TrimSpace(rec.PickCode)).First(&rf).Error; err == nil && strings.TrimSpace(rf.DriverName) != "" {
-			return strings.TrimSpace(rf.DriverName)
-		}
-	}
-	return strings.TrimSpace(fallback)
-}
-
-func matchesAnyDirPrefix(p string, prefixes []string) bool {
-	normPath := "/" + strings.TrimLeft(strings.TrimSpace(p), "/")
-	for _, pref := range prefixes {
-		np := "/" + strings.Trim(strings.TrimSpace(pref), "/")
-		if np == "/" || normPath == np || strings.HasPrefix(normPath, np+"/") {
-			return true
-		}
-	}
-	return false
 }
 
 // ---- Target Node Receive Rapid-Transfer Flow ----
 
 type ReceiveItemRequest struct {
-	SHA1          string `json:"sha1"`
-	FileName      string `json:"file_name"`
-	FileSize      int64  `json:"file_size"`
-	ReceiveDriver string `json:"receive_driver,omitempty"`
-	ReceiveDir    string `json:"receive_dir,omitempty"`
-	MediaType     string `json:"media_type,omitempty"`
-	TMDBID        int    `json:"tmdb_id,omitempty"`
-	TMDBTitle     string `json:"tmdb_title,omitempty"`
-	TMDBYear      int    `json:"tmdb_year,omitempty"`
-	Season        int    `json:"season,omitempty"`
-	Episode       int    `json:"episode,omitempty"`
+	SHA1               string `json:"sha1"`
+	FileName           string `json:"file_name"`
+	FileSize           int64  `json:"file_size"`
+	ReceiveDriver      string `json:"receive_driver,omitempty"`
+	ReceiveDir         string `json:"receive_dir,omitempty"`
+	SubscriptionID     uint   `json:"subscription_id,omitempty"`
+	MediaType          string `json:"media_type,omitempty"`
+	TMDBID             int    `json:"tmdb_id,omitempty"`
+	TMDBTitle          string `json:"tmdb_title,omitempty"`
+	OriginalTitle      string `json:"original_title,omitempty"`
+	TMDBYear           int    `json:"tmdb_year,omitempty"`
+	Season             int    `json:"season,omitempty"`
+	Episode            int    `json:"episode,omitempty"`
+	Origin             string `json:"origin,omitempty"`
+	OrganizerTaskIndex *int   `json:"organizer_task_index,omitempty"`
+	StrmTaskIndexes    []int  `json:"strm_task_indexes,omitempty"`
+	PlaybackStorageID  string `json:"playback_storage_id,omitempty"`
+	OverwriteExisting  bool   `json:"overwrite_existing,omitempty"`
+	SkipAutoPipeline   bool   `json:"-"`
 }
 
 type ReceiveResult struct {
@@ -1301,7 +1403,7 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 		res.FileID = created.ID
 		markCachedSHA1(created.ID)
 		record("success", "rapid", "direct", "")
-		if cfg.AutoPipeline && m.pipelineHook != nil {
+		if cfg.AutoPipeline && !req.SkipAutoPipeline && m.pipelineHook != nil {
 			m.pipelineHook(ctx, resolvedDriver, receiveDir, fileName, req)
 		}
 		return res
@@ -1327,7 +1429,7 @@ func (m *Manager) receiveFile(ctx context.Context, req ReceiveItemRequest, batch
 					res.HolderAlias = chResp.HolderNodeAlias
 					markCachedSHA1(created.ID)
 					record("success", "rapid", chResp.HolderNodeAlias, "")
-					if cfg.AutoPipeline && m.pipelineHook != nil {
+					if cfg.AutoPipeline && !req.SkipAutoPipeline && m.pipelineHook != nil {
 						m.pipelineHook(ctx, resolvedDriver, receiveDir, fileName, req)
 					}
 					return res

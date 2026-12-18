@@ -18,6 +18,7 @@ import {
   isStoragePluginInstance,
   listCloudDriverOptions,
   mergeDefaults,
+  resolveCloudDriverOptionValue,
 } from "@/lib/config"
 
 type UploadTaskConfig = ConfigData["upload"]["tasks"][number]
@@ -84,7 +85,8 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
       .map(inst => inst.name?.trim())
       .filter((name): name is string => Boolean(name))
   )
-  const selectedDriver = draft.driver_name?.trim() ?? ""
+  const selectedDriver = resolveCloudDriverOptionValue(driverOptions, draft.driver_name)
+  const hasMatchedDriver = selectedDriver !== "" && driverOptions.some(opt => opt.value === selectedDriver)
   const isCustomStorage = selectedDriver !== "" && customStorageNames.has(selectedDriver)
   const folderBrowseDisabledReason = hasActiveCloudStorage(config)
     ? ""
@@ -171,6 +173,9 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
                 {driverOptions.map(opt => (
                   <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
                 ))}
+                {selectedDriver && !hasMatchedDriver && (
+                  <SelectItem value={selectedDriver}>{selectedDriver}（未匹配到已启用配置）</SelectItem>
+                )}
               </SelectContent>
             </Select>
           </div>

@@ -100,12 +100,12 @@ export default function GlobalLimitsDialog({
         </DialogHeader>
 
         <div className="space-y-4 py-1">
-          <div className="flex items-center justify-between rounded-xl border border-border bg-card/70 px-3.5 py-3">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/14 text-amber-600 dark:text-amber-400">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card/70 px-3.5 py-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/14 text-amber-600 dark:text-amber-400">
                 <Turtle className="h-4 w-4" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="text-xs font-semibold text-foreground">备用限速（龟速模式）</div>
                 <div className="text-[11px] text-muted-foreground">启用下载器内置的备用速率限制预设</div>
               </div>

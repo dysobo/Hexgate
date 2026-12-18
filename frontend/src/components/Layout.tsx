@@ -49,25 +49,16 @@ export default function Layout() {
       window.matchMedia("(prefers-color-scheme: dark)").matches)
 
   const navItems = useMemo<DockNavItem[]>(() => {
-    const showDiscover = modulePrefs.subscriptions || modulePrefs.hexpool
-    const discoverLabel =
-      modulePrefs.subscriptions && modulePrefs.hexpool
-        ? "订阅与协作"
-        : modulePrefs.hexpool
-          ? "HexPool"
-          : "订阅"
-    const discoverShort = modulePrefs.hexpool && !modulePrefs.subscriptions ? "协作" : "订阅"
-
     return [
       { to: "/", label: "总览", shortLabel: "总览", icon: LayoutDashboard, end: true, mobilePrimary: true },
       { to: "/pipeline", label: "媒体管线", shortLabel: "管线", icon: Workflow, mobilePrimary: true },
-      ...(showDiscover
-        ? [{ to: "/discover", label: discoverLabel, shortLabel: discoverShort, icon: Sparkles, mobilePrimary: true }]
+      ...(modulePrefs.subscriptions
+        ? [{ to: "/discover", label: "订阅", shortLabel: "订阅", icon: Sparkles, mobilePrimary: true }]
         : []),
       { to: "/emby", label: "Emby", shortLabel: "Emby", icon: Tv, mobilePrimary: true },
       { to: "/settings", label: "设置", shortLabel: "设置", icon: Settings, mobilePrimary: true },
     ]
-  }, [modulePrefs.hexpool, modulePrefs.subscriptions])
+  }, [modulePrefs.subscriptions])
 
   const loadProfile = useCallback(() => {
     apiFetch("/api/profile")

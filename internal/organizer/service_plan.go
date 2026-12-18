@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 )
@@ -39,16 +40,19 @@ type moveSubRecord struct {
 }
 
 type organizerAction struct {
-	Kind       string
-	Resource   string
-	RecordID   uint
-	Path       string
-	NewName    string
-	DestID     string
-	DestPath   string
-	TargetPath string
-	Label      string
-	MoveRoot   bool
+	Kind              string
+	Resource          string
+	RecordID          uint
+	EpisodePlanID     uint
+	Path              string
+	NewName           string
+	DestID            string
+	DestPath          string
+	TargetPath        string
+	MovieVideoPath    string
+	Label             string
+	MoveRoot          bool
+	OverwriteExisting bool
 	// 移动目录时，同时更新该目录下多个子记录的 ID（例如剧集目录中的多集记录）
 	MoveRecords []moveSubRecord
 }
@@ -271,6 +275,13 @@ func (s *Service) walkPlanTree(ctx context.Context, tmdb *TMDBClient, taskIndex 
 				Group("文件", hexlog.Mono("路径", child.Path), hexlog.F("原因", "扩展名不在媒体白名单内")))
 			continue
 		}
+		if hint.effectiveContext().IsLocked() && isExtraOrSampleVideo(child.Name) {
+			stats.skipped++
+			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
+				Narrative("已跳过锁定媒体中的附加/样片视频「%s」", child.Name).
+				Group("文件", hexlog.Mono("路径", child.Path)))
+			continue
+		}
 		stats.processed++
 		if isEpisodeFile(child.Name) {
 			if tvDestPath == "" {
@@ -337,7 +348,8 @@ func (s *Service) planDirectoryResource(ctx context.Context, tmdb *TMDBClient, t
 		}
 		switch mediaContext.MediaType {
 		case "tv":
-			if !shouldPlanTVDirectoryResource(dir, videos, mediaExts) {
+			primaryVideos := filterPrimaryTVVideos(videos)
+			if len(primaryVideos) == 0 || !shouldPlanTVDirectoryResource(dir, primaryVideos, mediaExts) {
 				return true, newMediaContextError(MediaErrorTypeConflict, "订阅媒体类型为剧集，但目录 %q 不包含可识别的剧集结构", dir.Name)
 			}
 			if tvDestPath == "" {
@@ -346,14 +358,15 @@ func (s *Service) planDirectoryResource(ctx context.Context, tmdb *TMDBClient, t
 			}
 			return true, s.planTVDirectoryResource(ctx, tmdb, taskIndex, task, dir, videos, tvDestPath, tvPolicy, plan, stats, hint)
 		case "movie":
-			if shouldPlanTVDirectoryResource(dir, videos, mediaExts) || len(videos) != 1 {
+			primaryVideos := filterPrimaryMovieVideos(videos)
+			if shouldPlanTVDirectoryResource(dir, primaryVideos, mediaExts) || len(primaryVideos) != 1 {
 				return true, newMediaContextError(MediaErrorTypeConflict, "订阅媒体类型为电影，但目录 %q 包含剧集或多视频结构", dir.Name)
 			}
 			if movieDestPath == "" {
 				stats.skipped++
 				return true, nil
 			}
-			return true, s.planMovieDirectoryResource(ctx, tmdb, taskIndex, task, dir, videos[0], movieDestPath, moviePolicy, plan, stats, hint)
+			return true, s.planMovieDirectoryResource(ctx, tmdb, taskIndex, task, dir, primaryVideos[0], movieDestPath, moviePolicy, plan, stats, hint)
 		}
 	}
 	if !mediaContext.IsLocked() && isGenericContainerDirName(dir.Name) {
@@ -394,6 +407,17 @@ func (s *Service) planMovieDirectoryResource(ctx context.Context, tmdb *TMDBClie
 		s.createPipelineOrganizerRecord(taskIndex, task, "movie", video.Name, video.Path, parsed, nil, "", "", "failed", err.Error(), hint.pipelineJobID())
 		return err
 	}
+	overwrite := hint != nil && hint.OverwriteExisting
+	epPlans := s.loadEpisodePlanIndex(hint.pipelineJobID())
+	var epPlanID uint
+	if epPlan := epPlans.match(video.Path, video.Name); epPlan != nil {
+		if !epPlan.Selected {
+			stats.skipped++
+			s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "三坐标计划已取消选中")
+			return nil
+		}
+		epPlanID = epPlan.ID
+	}
 	baseName := movieBaseName(match)
 	categoryPath := categoryDestPath(movieDestPath, match, policy)
 	resource := "movie:" + baseName
@@ -401,12 +425,12 @@ func (s *Service) planMovieDirectoryResource(ctx context.Context, tmdb *TMDBClie
 	videoName := FormatMovieFileNameWithFields(match, videoParsed, filepath.Ext(video.Name), task.MovieNamingFields)
 	recordID := s.createPipelineOrganizerRecord(taskIndex, task, "movie", video.Name, video.Path, videoParsed, match, videoName, sourcePath(sourcePath(categoryPath, baseName), videoName), "planned", "", hint.pipelineJobID())
 	if video.Name != videoName {
-		plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, Path: video.Path, NewName: videoName, Label: video.Name, TargetPath: sourcePath(sourcePath(categoryPath, baseName), videoName)})
+		plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: video.Path, NewName: videoName, Label: video.Name, TargetPath: sourcePath(sourcePath(categoryPath, baseName), videoName)})
 	}
 	if dir.Name != baseName {
 		plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, Path: dir.Path, NewName: baseName, Label: dir.Name, MoveRoot: true})
 	}
-	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, Path: dir.Path, DestPath: categoryPath, Label: dir.Name, MoveRoot: true, TargetPath: sourcePath(sourcePath(categoryPath, baseName), videoName)})
+	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: dir.Path, DestPath: categoryPath, Label: dir.Name, MoveRoot: true, MovieVideoPath: video.Path, TargetPath: sourcePath(sourcePath(categoryPath, baseName), videoName), OverwriteExisting: overwrite})
 	stats.processed++
 	if task.DryRun {
 		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
@@ -432,42 +456,82 @@ func (s *Service) planTVDirectoryResource(ctx context.Context, tmdb *TMDBClient,
 	baseName := movieBaseName(match)
 	categoryPath := categoryDestPath(tvDestPath, match, policy)
 	resource := "tv:" + baseName
+	mediaContext := hint.effectiveContext()
+	overwrite := hint != nil && hint.OverwriteExisting
+	epPlans := s.loadEpisodePlanIndex(hint.pipelineJobID())
 	episodes := make([]ParsedName, 0, len(videos))
-	for _, video := range videos {
-		episodes = append(episodes, ParseMediaName(video.Name))
+	matchedPlans := make([]*database.DownloadEpisodePlan, len(videos))
+	for i, video := range videos {
+		ep := applySeasonFallback(video, ParseMediaName(video.Name), mediaContext)
+		if epPlan := epPlans.match(video.Path, video.Name); epPlan != nil {
+			matchedPlans[i] = epPlan
+			if epPlan.LibrarySeason > 0 {
+				ep.Season = epPlan.LibrarySeason
+				ep.SeasonExplicit = true
+			}
+			if epPlan.LibraryEpisode > 0 {
+				ep.Episode = epPlan.LibraryEpisode
+			}
+		}
+		episodes = append(episodes, ep)
 	}
 	episodes = NormalizeEpisodeSequenceForMatch(episodes, match)
 	for i, video := range videos {
 		ep := episodes[i]
-		if ShouldSkipEpisode(ep) {
+		epPlan := matchedPlans[i]
+		if epPlan != nil {
+			if !epPlan.Selected {
+				stats.skipped++
+				s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "三坐标计划已取消选中")
+				s.createPipelineOrganizerRecord(taskIndex, task, "tv", video.Name, video.Path, ep, match, "", "", "skipped", "三坐标计划取消选中", hint.pipelineJobID())
+				continue
+			}
+			if epPlan.LibrarySeason > 0 {
+				ep.Season = epPlan.LibrarySeason
+				ep.SeasonExplicit = true
+			}
+			if epPlan.LibraryEpisode > 0 {
+				ep.Episode = epPlan.LibraryEpisode
+			}
+		}
+		if ShouldSkipEpisode(ep) || isExtraOrSampleVideo(video.Name) {
 			stats.skipped++
+			if epPlan != nil {
+				s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "非正片附加内容")
+			}
 			s.createPipelineOrganizerRecord(taskIndex, task, "tv", video.Name, video.Path, ep, match, "", "", "skipped", "非正片附加内容", hint.pipelineJobID())
 			s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_extra").
 				Narrative("已跳过非正片附加内容「%s」（所属剧集《%s》）", video.Name, baseName).
 				Group("文件", hexlog.Mono("路径", video.Path)))
 			continue
 		}
-		if !isParsedEpisode(ep, video.Name) {
+		if !isParsedEpisode(ep, video.Name) && (epPlan == nil || epPlan.LibraryEpisode <= 0) {
 			stats.skipped++
 			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.skip_unparsed_episode").
 				Narrative("未能从文件名「%s」中解析出集数，已跳过（所属剧集《%s》）", video.Name, baseName).
 				Group("文件", hexlog.Mono("路径", video.Path)))
 			continue
 		}
+		var epPlanID uint
+		if epPlan != nil {
+			epPlanID = epPlan.ID
+		}
 		newName := FormatEpisodeFileNameWithFields(match, ep, filepath.Ext(video.Name), task.TVNamingFields)
 		targetPath := sourcePath(sourcePath(sourcePath(categoryPath, baseName), seasonDirName(ep.Season)), newName)
 		recordID := s.createPipelineOrganizerRecord(taskIndex, task, "tv", video.Name, video.Path, ep, match, newName, targetPath, "planned", "", hint.pipelineJobID())
 		if video.Name != newName {
-			plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, Path: video.Path, NewName: newName, Label: video.Name, TargetPath: targetPath})
+			plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: video.Path, NewName: newName, Label: video.Name, TargetPath: targetPath})
 		}
 		plan.Actions = append(plan.Actions, organizerAction{
-			Kind:       "move",
-			Resource:   resource,
-			RecordID:   recordID,
-			Path:       video.Path,
-			DestPath:   sourcePath(sourcePath(categoryPath, baseName), seasonDirName(ep.Season)),
-			TargetPath: targetPath,
-			Label:      video.Name,
+			Kind:              "move",
+			Resource:          resource,
+			RecordID:          recordID,
+			EpisodePlanID:     epPlanID,
+			Path:              video.Path,
+			DestPath:          sourcePath(sourcePath(categoryPath, baseName), seasonDirName(ep.Season)),
+			TargetPath:        targetPath,
+			Label:             video.Name,
+			OverwriteExisting: overwrite,
 		})
 		stats.processed++
 	}
@@ -487,6 +551,16 @@ func (s *Service) planMovieFile(ctx context.Context, tmdb *TMDBClient, taskIndex
 		s.createPipelineOrganizerRecord(taskIndex, task, "movie", file.Name, file.Path, parsed, nil, "", "", "failed", err.Error(), hint.pipelineJobID())
 		return err
 	}
+	overwrite := hint != nil && hint.OverwriteExisting
+	epPlans := s.loadEpisodePlanIndex(hint.pipelineJobID())
+	var epPlanID uint
+	if epPlan := epPlans.match(file.Path, file.Name); epPlan != nil {
+		if !epPlan.Selected {
+			s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "三坐标计划已取消选中")
+			return nil
+		}
+		epPlanID = epPlan.ID
+	}
 	baseName := movieBaseName(match)
 	categoryPath := categoryDestPath(movieDestPath, match, policy)
 	resource := "movie:" + baseName
@@ -494,9 +568,9 @@ func (s *Service) planMovieFile(ctx context.Context, tmdb *TMDBClient, taskIndex
 	targetPath := sourcePath(sourcePath(categoryPath, baseName), newName)
 	recordID := s.createPipelineOrganizerRecord(taskIndex, task, "movie", file.Name, file.Path, parsed, match, newName, targetPath, "planned", "", hint.pipelineJobID())
 	if file.Name != newName {
-		plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, Path: file.Path, NewName: newName, Label: file.Name, TargetPath: targetPath})
+		plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: file.Path, NewName: newName, Label: file.Name, TargetPath: targetPath})
 	}
-	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, Path: file.Path, DestPath: sourcePath(categoryPath, baseName), Label: file.Name, TargetPath: targetPath})
+	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: file.Path, DestPath: sourcePath(categoryPath, baseName), Label: file.Name, TargetPath: targetPath, OverwriteExisting: overwrite})
 	if task.DryRun {
 		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
 			Narrative("【演练】计划将电影「%s」归档为《%s》", file.Name, baseName).
@@ -507,8 +581,29 @@ func (s *Service) planMovieFile(ctx context.Context, tmdb *TMDBClient, taskIndex
 }
 
 func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex int, task gcfg.OrganizerTask, file *treeNode, tvDestPath string, policy gcfg.CategoryPolicy, plan *organizerPlan, hint *MediaHint) error {
-	parsed := ParseMediaName(file.Name)
+	mediaContext := hint.effectiveContext()
+	overwrite := hint != nil && hint.OverwriteExisting
+	parsed := applySeasonFallback(file, ParseMediaName(file.Name), mediaContext)
+	epPlans := s.loadEpisodePlanIndex(hint.pipelineJobID())
+	epPlan := epPlans.match(file.Path, file.Name)
+	if epPlan != nil {
+		if !epPlan.Selected {
+			s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "三坐标计划已取消选中")
+			s.createPipelineOrganizerRecord(taskIndex, task, "tv", file.Name, file.Path, parsed, nil, "", "", "skipped", "三坐标计划取消选中", hint.pipelineJobID())
+			return nil
+		}
+		if epPlan.LibrarySeason > 0 {
+			parsed.Season = epPlan.LibrarySeason
+			parsed.SeasonExplicit = true
+		}
+		if epPlan.LibraryEpisode > 0 {
+			parsed.Episode = epPlan.LibraryEpisode
+		}
+	}
 	if ShouldSkipEpisode(parsed) {
+		if epPlan != nil {
+			s.markEpisodePlanStatus(epPlan.ID, database.EpisodePlanStatusSkipped, "", "非正片附加内容")
+		}
 		s.createPipelineOrganizerRecord(taskIndex, task, "tv", file.Name, file.Path, parsed, nil, "", "", "skipped", "非正片附加内容", hint.pipelineJobID())
 		return nil
 	}
@@ -518,6 +613,19 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 		return err
 	}
 	parsed = NormalizeEpisodeSequenceForMatch([]ParsedName{parsed}, match)[0]
+	if epPlan != nil {
+		if epPlan.LibrarySeason > 0 {
+			parsed.Season = epPlan.LibrarySeason
+			parsed.SeasonExplicit = true
+		}
+		if epPlan.LibraryEpisode > 0 {
+			parsed.Episode = epPlan.LibraryEpisode
+		}
+	}
+	var epPlanID uint
+	if epPlan != nil {
+		epPlanID = epPlan.ID
+	}
 	// 季 0 表示特典（S00），保留原值；只有完全没解析出季号的才会走到这里，
 	// 而那种情况在进入本函数前已被 isEpisodeName 排除。
 	baseName := movieBaseName(match)
@@ -527,9 +635,9 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 	seasonPath := sourcePath(sourcePath(categoryPath, baseName), seasonDirName(parsed.Season))
 	recordID := s.createPipelineOrganizerRecord(taskIndex, task, "tv", file.Name, file.Path, parsed, match, newName, sourcePath(seasonPath, newName), "planned", "", hint.pipelineJobID())
 	if file.Name != newName {
-		plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, Path: file.Path, NewName: newName, Label: file.Name, TargetPath: sourcePath(seasonPath, newName)})
+		plan.Actions = append(plan.Actions, organizerAction{Kind: "rename", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: file.Path, NewName: newName, Label: file.Name, TargetPath: sourcePath(seasonPath, newName)})
 	}
-	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, Path: file.Path, DestPath: seasonPath, Label: file.Name, TargetPath: sourcePath(seasonPath, newName)})
+	plan.Actions = append(plan.Actions, organizerAction{Kind: "move", Resource: resource, RecordID: recordID, EpisodePlanID: epPlanID, Path: file.Path, DestPath: seasonPath, Label: file.Name, TargetPath: sourcePath(seasonPath, newName), OverwriteExisting: overwrite})
 	if task.DryRun {
 		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.dryrun_plan").
 			Narrative("【演练】计划将剧集「%s」归档至《%s》%s", file.Name, baseName, seasonDirName(parsed.Season)).
@@ -537,4 +645,68 @@ func (s *Service) planTVFile(ctx context.Context, tmdb *TMDBClient, taskIndex in
 			Group("媒体", hexlog.F("类型", "剧集"), hexlog.F("匹配", fmt.Sprintf("TMDB #%d", match.ID)), hexlog.F("目标文件", newName)))
 	}
 	return nil
+}
+
+type episodePlanIndex struct {
+	byPath map[string]*database.DownloadEpisodePlan
+	byBase map[string]*database.DownloadEpisodePlan
+}
+
+func (s *Service) loadEpisodePlanIndex(pipelineJobID uint) *episodePlanIndex {
+	if s == nil || s.store == nil || s.store.DB == nil || s.store.EpisodePlans == nil || pipelineJobID == 0 {
+		return nil
+	}
+	rows, err := s.store.EpisodePlans.ListByPipelineJobID(s.store.DB, pipelineJobID)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	idx := &episodePlanIndex{
+		byPath: make(map[string]*database.DownloadEpisodePlan, len(rows)),
+		byBase: make(map[string]*database.DownloadEpisodePlan, len(rows)),
+	}
+	for i := range rows {
+		row := rows[i]
+		p := strings.ToLower(cleanRemotePath(strings.ReplaceAll(row.FilePath, "\\", "/")))
+		if p != "" {
+			idx.byPath[p] = &row
+		}
+		base := strings.ToLower(strings.TrimSpace(filepath.Base(strings.ReplaceAll(row.FilePath, "\\", "/"))))
+		if base != "" {
+			if _, exists := idx.byBase[base]; !exists {
+				idx.byBase[base] = &row
+			}
+		}
+	}
+	return idx
+}
+
+func (idx *episodePlanIndex) match(path, name string) *database.DownloadEpisodePlan {
+	if idx == nil {
+		return nil
+	}
+	clean := strings.ToLower(cleanRemotePath(strings.ReplaceAll(path, "\\", "/")))
+	if clean != "" {
+		if row, ok := idx.byPath[clean]; ok {
+			return row
+		}
+		for k, row := range idx.byPath {
+			if strings.HasSuffix(clean, "/"+k) || strings.HasSuffix(k, "/"+clean) {
+				return row
+			}
+		}
+	}
+	base := strings.ToLower(strings.TrimSpace(name))
+	if base != "" {
+		if row, ok := idx.byBase[base]; ok {
+			return row
+		}
+	}
+	return nil
+}
+
+func (s *Service) markEpisodePlanStatus(planID uint, status, targetPath, note string) {
+	if s == nil || s.store == nil || s.store.DB == nil || s.store.EpisodePlans == nil || planID == 0 {
+		return
+	}
+	_ = s.store.EpisodePlans.UpdateStatus(s.store.DB, planID, status, targetPath, note)
 }

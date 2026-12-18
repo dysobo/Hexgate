@@ -21,16 +21,28 @@ type poolDriverEntry struct {
 	instanceID             string
 	name                   string
 	configName             string
+	uid                    string
 	cookie                 string
 	driver                 *p115.Driver115
 	cdnClient              *http.Client
 	downloadInfoWithUAFunc func(ctx context.Context, pickCode, userAgent string) (*models.DownloadInfo, error)
 }
 
+func (e *poolDriverEntry) accountKey() string {
+	if e == nil {
+		return ""
+	}
+	if uid := strings.TrimSpace(e.uid); uid != "" {
+		return "uid:" + uid
+	}
+	return strings.TrimSpace(e.name)
+}
+
 type poolGuestEntry struct {
 	instanceID     string
 	name           string
 	configName     string
+	uid            string
 	cookie         string
 	driver         *p115.Driver115
 	cdnClient      *http.Client
@@ -40,6 +52,16 @@ type poolGuestEntry struct {
 	cleanupHigh    int
 }
 
+func (g *poolGuestEntry) accountKey() string {
+	if g == nil {
+		return ""
+	}
+	if uid := strings.TrimSpace(g.uid); uid != "" {
+		return "uid:" + uid
+	}
+	return strings.TrimSpace(g.name)
+}
+
 type Plugin115 struct {
 	logger *zap.Logger
 	state  *stateStore
@@ -47,7 +69,7 @@ type Plugin115 struct {
 	poolMu           sync.RWMutex
 	driverEntries    []*poolDriverEntry
 	guestEntries     []*poolGuestEntry
-	personalGuests   map[string]*poolGuestEntry // opaque UserKey -> personal guest entry
+	personalGuests   map[string][]*poolGuestEntry // opaque UserKey -> sibling personal guest entries
 	poolFingerprints map[string]struct{}
 	pendingDisabled  []string
 
@@ -101,7 +123,7 @@ func NewPlugin115(stateDir string, logger *zap.Logger) *Plugin115 {
 	p := &Plugin115{
 		logger:             logger,
 		state:              newStateStore(stateDir),
-		personalGuests:     make(map[string]*poolGuestEntry),
+		personalGuests:     make(map[string][]*poolGuestEntry),
 		stickyMap:          make(map[string]*stickyEntry),
 		guestLastUsed:      make(map[string]time.Time),
 		coPlaySessions:     make(map[string]*coPlaySession),
@@ -311,7 +333,7 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		newDrivers       []*poolDriverEntry
 		newGuests        []*poolGuestEntry
 		personalByInst   = make(map[string]*poolGuestEntry)
-		newPersonal      = make(map[string]*poolGuestEntry)
+		newPersonal      = make(map[string][]*poolGuestEntry)
 		nextFingerprints = make(map[string]struct{})
 		disabledDetected []string
 		skipLoginCheck   = false
@@ -343,10 +365,11 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		if proxy := extraString(instCfg.Extra, "proxy"); proxy != "" {
 			d.SetProxy(proxy)
 		}
+		quotaKey := p115.QuotaKeyForCookie(cookie, name)
 		if budget := extraInt(instCfg.Extra, "daily_budget"); budget > 0 {
-			p115.SetAccountDailyBudget(name, budget)
+			p115.SetAccountDailyBudget(quotaKey, budget)
 		} else if poolDailyBudget > 0 {
-			p115.SetAccountDailyBudget(name, poolDailyBudget)
+			p115.SetAccountDailyBudget(quotaKey, poolDailyBudget)
 		}
 		if qps := extraFloat(instCfg.Extra, "download_qps"); qps > 0 {
 			d.SetQPS(qps)
@@ -373,6 +396,10 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 			}
 		}
 
+		entryUID := p115.NormalizeCookieUID(cookie)
+		if entryUID == "" {
+			entryUID = p115.NormalizeCookieUID(d.GetUserID())
+		}
 		cdnCli := newCDNHTTPClient(cookie, extraString(instCfg.Extra, "proxy"))
 		switch role {
 		case "guest":
@@ -382,6 +409,7 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 				instanceID:     instCfg.ID,
 				name:           name,
 				configName:     instCfg.Name,
+				uid:            entryUID,
 				cookie:         cookie,
 				driver:         d,
 				cdnClient:      cdnCli,
@@ -394,13 +422,17 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 			fp := poolAccountFingerprint("personal", name, cookie)
 			nextFingerprints[fp] = struct{}{}
 			g := &poolGuestEntry{
-				instanceID:  instCfg.ID,
-				name:        "personal:" + name,
-				configName:  instCfg.Name,
-				cookie:      cookie,
-				driver:      d,
-				cdnClient:   cdnCli,
-				targetDirID: "0",
+				instanceID:     instCfg.ID,
+				name:           "personal:" + name,
+				configName:     instCfg.Name,
+				uid:            entryUID,
+				cookie:         cookie,
+				driver:         d,
+				cdnClient:      cdnCli,
+				targetDirID:    "0",
+				cleanupEnabled: extraBool(instCfg.Extra, "guest_cleanup_enabled"),
+				cleanupLow:     extraInt(instCfg.Extra, "guest_cleanup_low"),
+				cleanupHigh:    extraInt(instCfg.Extra, "guest_cleanup_high"),
 			}
 			if instCfg.ID != "" {
 				personalByInst[instCfg.ID] = g
@@ -419,6 +451,7 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 				instanceID: instCfg.ID,
 				name:       entryName,
 				configName: instCfg.Name,
+				uid:        entryUID,
 				cookie:     cookie,
 				driver:     d,
 				cdnClient:  cdnCli,
@@ -426,15 +459,30 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 		}
 	}
 
-	for userKey, targetInst := range cfg.UserKeyMap {
+	appendPersonalTarget := func(userKey, targetInst string) {
 		userKey = strings.TrimSpace(userKey)
 		targetInst = strings.TrimSpace(targetInst)
 		if userKey == "" || targetInst == "" {
-			continue
+			return
 		}
-		if g := personalByInst[targetInst]; g != nil {
-			newPersonal[userKey] = g
+		g := personalByInst[targetInst]
+		if g == nil {
+			return
 		}
+		for _, existing := range newPersonal[userKey] {
+			if existing == g {
+				return
+			}
+		}
+		newPersonal[userKey] = append(newPersonal[userKey], g)
+	}
+	for userKey, targets := range cfg.UserKeyGroups {
+		for _, targetInst := range targets {
+			appendPersonalTarget(userKey, targetInst)
+		}
+	}
+	for userKey, targetInst := range cfg.UserKeyMap {
+		appendPersonalTarget(userKey, targetInst)
 	}
 
 	p.poolMu.Lock()
@@ -509,17 +557,19 @@ func (p *Plugin115) SyncStreamPool(_ context.Context, cfg vfsplugin.StreamPoolCo
 			}
 		}
 		seenOldPersonal := make(map[*poolGuestEntry]struct{}, len(oldPersonal))
-		for _, old := range oldPersonal {
-			if old == nil {
-				continue
-			}
-			if _, dup := seenOldPersonal[old]; dup {
-				continue
-			}
-			seenOldPersonal[old] = struct{}{}
-			fp := poolAccountFingerprint("personal", firstNonEmptyString(old.configName, old.name), old.cookie)
-			if _, ok := nextFingerprints[fp]; !ok {
-				p.purgeDownloadCachesForAccount(old.name)
+		for _, group := range oldPersonal {
+			for _, old := range group {
+				if old == nil {
+					continue
+				}
+				if _, dup := seenOldPersonal[old]; dup {
+					continue
+				}
+				seenOldPersonal[old] = struct{}{}
+				fp := poolAccountFingerprint("personal", firstNonEmptyString(old.configName, old.name), old.cookie)
+				if _, ok := nextFingerprints[fp]; !ok {
+					p.purgeDownloadCachesForAccount(old.name)
+				}
 			}
 		}
 	}
@@ -536,7 +586,7 @@ func closeHTTPClientIdle(c *http.Client) {
 	}
 }
 
-func closePoolEntries(drivers []*poolDriverEntry, guests []*poolGuestEntry, personal map[string]*poolGuestEntry) {
+func closePoolEntries(drivers []*poolDriverEntry, guests []*poolGuestEntry, personal map[string][]*poolGuestEntry) {
 	for _, d := range drivers {
 		if d == nil {
 			continue
@@ -556,18 +606,20 @@ func closePoolEntries(drivers []*poolDriverEntry, guests []*poolGuestEntry, pers
 		closeHTTPClientIdle(g.cdnClient)
 	}
 	seen := make(map[*poolGuestEntry]struct{}, len(personal))
-	for _, g := range personal {
-		if g == nil {
-			continue
+	for _, group := range personal {
+		for _, g := range group {
+			if g == nil {
+				continue
+			}
+			if _, dup := seen[g]; dup {
+				continue
+			}
+			seen[g] = struct{}{}
+			if g.driver != nil {
+				_ = g.driver.Close()
+			}
+			closeHTTPClientIdle(g.cdnClient)
 		}
-		if _, dup := seen[g]; dup {
-			continue
-		}
-		seen[g] = struct{}{}
-		if g.driver != nil {
-			_ = g.driver.Close()
-		}
-		closeHTTPClientIdle(g.cdnClient)
 	}
 }
 
@@ -576,7 +628,7 @@ func (p *Plugin115) ResolvePoolStream(ctx context.Context, req vfsplugin.StreamR
 	if selected == nil {
 		selected = p.pickDriverByIP(req.ClientIP)
 	}
-	personalGuest := p.pickGuestForUserKey(req.UserKey)
+	personalGuests := p.pickGuestsForUserKey(req.UserKey)
 	userAgent := normalizeUserAgent(req.UserAgent)
 
 	pickCode := strings.TrimSpace(req.PickCode)
@@ -591,7 +643,7 @@ func (p *Plugin115) ResolvePoolStream(ctx context.Context, req vfsplugin.StreamR
 	}
 
 	if p.shouldUseInstantTransfer() && selected != nil {
-		targetGuests := p.instantTransferTargetGuests(personalGuest)
+		targetGuests := p.instantTransferTargetGuests(personalGuests...)
 		if len(targetGuests) > 0 {
 			adapterSource := sourceRef
 			filename := filepathBaseForTransfer(adapterSource)

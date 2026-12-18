@@ -76,6 +76,15 @@ func getSubscriptionHealthHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, svc.PipelineHealth())
 }
 
+func buildAvailableSubscriptionSources(cfg *gcfg.Config) []subscription.PrepareSourceOption {
+	if cfg == nil {
+		return []subscription.PrepareSourceOption{}
+	}
+	svc := subscription.NewService(nil, nil, func() *gcfg.Config { return cfg })
+	svc.SetSourceCatalog(&serverSourceCatalog{cfg: cfg})
+	return svc.AvailableSubscriptionSources()
+}
+
 func buildSubscriptionSettingsView(cfg *gcfg.Config) gin.H {
 	return gin.H{
 		"scheduler_enabled":              cfg.Subscription.EffectiveSchedulerEnabled(),
@@ -83,7 +92,9 @@ func buildSubscriptionSettingsView(cfg *gcfg.Config) gin.H {
 		"active_search_interval_minutes": cfg.Subscription.EffectiveActiveSearchIntervalMinutes(),
 		"staging_dir":                    strings.TrimSpace(cfg.Subscription.StagingDir),
 		"default_storage_id":             strings.TrimSpace(cfg.Subscription.DefaultStorageID),
+		"resolved_default_storage_id":    subscription.ResolveDefaultStorageID(cfg),
 		"default_downloader_id":          strings.TrimSpace(cfg.Subscription.DefaultDownloaderID),
+		"available_sources":              buildAvailableSubscriptionSources(cfg),
 	}
 }
 
@@ -311,6 +322,7 @@ func updateSubscriptionHandler(c *gin.Context) {
 		_, req.HasSeasons = rawMap["seasons"]
 		_, req.HasEpisodeCaps = rawMap["episode_caps"]
 		_, req.HasPinnedShares = rawMap["pinned_shares"]
+		_, req.HasSourceIDs = rawMap["source_ids"]
 	}
 	detail, err := svc.UpdateSubscription(id, req)
 	if err != nil {

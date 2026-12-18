@@ -217,10 +217,13 @@ func TestHexPoolIncrementalBehaviorSync(t *testing.T) {
 	drv.dirs["/Movies"] = &vfs.File{ID: "cid_root", Name: "Movies", IsDirFlag: 1}
 
 	cfg := &gcfg.Config{
+		Strm: gcfg.StrmConfig{
+			Tasks: []gcfg.StrmTask{
+				{Name: "电影 STRM", Enabled: true, Path: "/Movies"},
+			},
+		},
 		HexPool: gcfg.HexPoolConfig{
-			Enabled:     false,
-			PublishMode: "dirs",
-			PublishDirs: []string{"/Movies"},
+			Enabled: false,
 		},
 	}
 	mgr := NewManager(ManagerOptions{

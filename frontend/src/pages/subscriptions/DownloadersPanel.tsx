@@ -505,7 +505,7 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
                         </p>
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5" onClick={e => e.stopPropagation()}>
+                    <div className="flex w-full flex-wrap items-center justify-end gap-1.5 sm:w-auto" onClick={e => e.stopPropagation()}>
                       <Button
                         size="sm"
                         variant="secondary"
@@ -638,13 +638,13 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange }: P
                     <p className="text-[11px] text-muted-foreground">{lc.message}</p>
                   </div>
                   {lc.readable && lc.same_device ? (
-                    <Badge className="bg-emerald-500/15 text-emerald-600 border-emerald-500/30 shrink-0">
+                    <Badge className="self-start sm:self-center bg-emerald-500/15 text-emerald-600 border-emerald-500/30 shrink-0">
                       <CheckCircle2 className="mr-1 h-3 w-3" />同盘硬链就绪
                     </Badge>
                   ) : lc.readable ? (
-                    <Badge variant="warning" className="shrink-0">跨盘复制模式</Badge>
+                    <Badge variant="warning" className="self-start sm:self-center shrink-0">跨盘复制模式</Badge>
                   ) : (
-                    <Badge variant="destructive" className="shrink-0">
+                    <Badge variant="destructive" className="self-start sm:self-center shrink-0">
                       <XCircle className="mr-1 h-3 w-3" />目录不可见
                     </Badge>
                   )}

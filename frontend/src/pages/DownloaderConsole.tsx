@@ -922,7 +922,7 @@ export default function DownloaderConsole() {
           </Button>
 
           <Select value={String(refreshIntervalSec)} onValueChange={v => setRefreshIntervalSec(Number(v))}>
-            <SelectTrigger className="h-8 w-[84px] rounded-full text-xs">
+            <SelectTrigger className="h-8 w-[104px] rounded-full text-xs">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -961,60 +961,60 @@ export default function DownloaderConsole() {
 
       {/* 4 Compact Live Summary Metric Cards */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="rounded-[18px] border border-border bg-card px-4 py-3.5 shadow-[var(--hg-shadow-card)]">
+        <div className="min-w-0 rounded-[18px] border border-border bg-card px-3 py-3 sm:px-4 sm:py-3.5 shadow-[var(--hg-shadow-card)]">
           <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
             <span>实时下载</span>
-            <ArrowDown className="h-3.5 w-3.5 text-primary" />
+            <ArrowDown className="h-3.5 w-3.5 shrink-0 text-primary" />
           </div>
-          <div className="mt-1.5 font-mono text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
+          <div className="mt-1.5 truncate font-mono text-[17px] sm:text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
             {formatSpeed(summary.totalDL)}
           </div>
-          <div className="mt-1 flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-            <span>下载中 {summary.counts.downloading}</span>
-            <span>{limits?.download_bps ? `限 ${formatSpeed(limits.download_bps)}` : "不限速"}</span>
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+            <span className="whitespace-nowrap">下载中 {summary.counts.downloading}</span>
+            <span className="whitespace-nowrap">{limits?.download_bps ? `限 ${formatSpeed(limits.download_bps)}` : "不限速"}</span>
           </div>
         </div>
 
-        <div className="rounded-[18px] border border-border bg-card px-4 py-3.5 shadow-[var(--hg-shadow-card)]">
+        <div className="min-w-0 rounded-[18px] border border-border bg-card px-3 py-3 sm:px-4 sm:py-3.5 shadow-[var(--hg-shadow-card)]">
           <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
             <span>实时上传</span>
-            <ArrowUp className="h-3.5 w-3.5 text-emerald-500" />
+            <ArrowUp className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
           </div>
-          <div className="mt-1.5 font-mono text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
+          <div className="mt-1.5 truncate font-mono text-[17px] sm:text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
             {formatSpeed(summary.totalUL)}
           </div>
-          <div className="mt-1 flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-            <span>做种中 {summary.counts.seeding}</span>
-            <span>{limits?.upload_bps ? `限 ${formatSpeed(limits.upload_bps)}` : "不限速"}</span>
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+            <span className="whitespace-nowrap">做种中 {summary.counts.seeding}</span>
+            <span className="whitespace-nowrap">{limits?.upload_bps ? `限 ${formatSpeed(limits.upload_bps)}` : "不限速"}</span>
           </div>
         </div>
 
-        <div className="rounded-[18px] border border-border bg-card px-4 py-3.5 shadow-[var(--hg-shadow-card)]">
+        <div className="min-w-0 rounded-[18px] border border-border bg-card px-3 py-3 sm:px-4 sm:py-3.5 shadow-[var(--hg-shadow-card)]">
           <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
             <span>任务总览</span>
-            <Activity className="h-3.5 w-3.5 text-indigo-500" />
+            <Activity className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
           </div>
-          <div className="mt-1.5 flex items-baseline gap-2">
-            <span className="font-mono text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
+          <div className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+            <span className="font-mono text-[17px] sm:text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
               {summary.counts.all}
             </span>
-            <span className="text-xs text-muted-foreground tabular-nums">{formatBytes(summary.totalSize)}</span>
+            <span className="truncate text-xs text-muted-foreground tabular-nums">{formatBytes(summary.totalSize)}</span>
           </div>
-          <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
-            <span>暂停 {summary.counts.paused}</span>
+          <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+            <span className="whitespace-nowrap">暂停 {summary.counts.paused}</span>
             <span>·</span>
-            <span className={summary.counts.error > 0 ? "font-medium text-destructive" : undefined}>
+            <span className={cn("whitespace-nowrap", summary.counts.error > 0 && "font-medium text-destructive")}>
               异常 {summary.counts.error}
             </span>
           </div>
         </div>
 
-        <div className="rounded-[18px] border border-border bg-card px-4 py-3.5 shadow-[var(--hg-shadow-card)]">
+        <div className="min-w-0 rounded-[18px] border border-border bg-card px-3 py-3 sm:px-4 sm:py-3.5 shadow-[var(--hg-shadow-card)]">
           <div className="flex items-center justify-between text-[11.5px] font-medium text-muted-foreground">
             <span>磁盘可用空间</span>
-            <HardDrive className="h-3.5 w-3.5 text-sky-500" />
+            <HardDrive className="h-3.5 w-3.5 shrink-0 text-sky-500" />
           </div>
-          <div className="mt-1.5 font-mono text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
+          <div className="mt-1.5 truncate font-mono text-[17px] sm:text-[20px] font-bold tracking-[-0.02em] text-foreground tabular-nums">
             {status?.free_space_bytes ? formatBytes(status.free_space_bytes) : "—"}
           </div>
           <div className="mt-1 truncate text-[11px] text-muted-foreground">
@@ -1095,8 +1095,8 @@ export default function DownloaderConsole() {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[200px] flex-1">
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+          <div className="relative w-full min-w-0 sm:min-w-[200px] sm:flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={searchQuery}
@@ -1116,77 +1116,79 @@ export default function DownloaderConsole() {
             )}
           </div>
 
-          {isQB && (
-            <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-              <SelectTrigger className="h-9 w-[136px] text-xs">
-                <SelectValue placeholder="全部分类" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL_VALUE}>全部分类</SelectItem>
-                <SelectItem value={EMPTY_VALUE}>未分类</SelectItem>
-                {summary.categories.map(cat => (
-                  <SelectItem key={cat} value={cat}>{cat}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+            {isQB && (
+              <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+                <SelectTrigger className="h-9 w-full sm:w-[136px] text-xs">
+                  <SelectValue placeholder="全部分类" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL_VALUE}>全部分类</SelectItem>
+                  <SelectItem value={EMPTY_VALUE}>未分类</SelectItem>
+                  {summary.categories.map(cat => (
+                    <SelectItem key={cat} value={cat}>{cat}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
 
-          {summary.tags.length > 0 && (
-            <Select value={tagFilter} onValueChange={setTagFilter}>
-              <SelectTrigger className="h-9 w-[132px] text-xs">
-                <SelectValue placeholder="全部标签" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL_VALUE}>全部标签</SelectItem>
-                <SelectItem value={EMPTY_VALUE}>无标签</SelectItem>
-                {summary.tags.map(tg => (
-                  <SelectItem key={tg} value={tg}>{tg}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
+            {summary.tags.length > 0 && (
+              <Select value={tagFilter} onValueChange={setTagFilter}>
+                <SelectTrigger className="h-9 w-full sm:w-[132px] text-xs">
+                  <SelectValue placeholder="全部标签" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL_VALUE}>全部标签</SelectItem>
+                  <SelectItem value={EMPTY_VALUE}>无标签</SelectItem>
+                  {summary.tags.map(tg => (
+                    <SelectItem key={tg} value={tg}>{tg}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
 
-          {summary.trackers.length > 0 && (
-            <Select value={trackerFilter} onValueChange={setTrackerFilter}>
-              <SelectTrigger className="h-9 w-[156px] text-xs">
-                <SelectValue placeholder="全部站点" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL_VALUE}>全部 Tracker</SelectItem>
-                {summary.trackers.map(host => (
-                  <SelectItem key={host} value={host}>{host}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
+            {summary.trackers.length > 0 && (
+              <Select value={trackerFilter} onValueChange={setTrackerFilter}>
+                <SelectTrigger className="h-9 w-full sm:w-[156px] text-xs">
+                  <SelectValue placeholder="全部站点" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL_VALUE}>全部 Tracker</SelectItem>
+                  {summary.trackers.map(host => (
+                    <SelectItem key={host} value={host}>{host}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
 
-          <div className="flex items-center gap-1">
-            <Select value={sortField} onValueChange={v => setSortField(v as SortField)}>
-              <SelectTrigger className="h-9 w-[122px] text-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="added">添加时间</SelectItem>
-                <SelectItem value="queue">队列顺序</SelectItem>
-                <SelectItem value="dlspeed">下载速度</SelectItem>
-                <SelectItem value="upspeed">上传速度</SelectItem>
-                <SelectItem value="progress">完成进度</SelectItem>
-                <SelectItem value="size">文件体积</SelectItem>
-                <SelectItem value="ratio">分享率</SelectItem>
-                <SelectItem value="seeding_time">做种时长</SelectItem>
-                <SelectItem value="name">种子名称</SelectItem>
-                <SelectItem value="state">任务状态</SelectItem>
-              </SelectContent>
-            </Select>
-            <Button
-              size="icon-sm"
-              variant="outline"
-              className="h-9 w-9 shrink-0"
-              onClick={() => setSortDir(d => (d === "desc" ? "asc" : "desc"))}
-              title={sortDir === "desc" ? "当前降序，点击切换升序" : "当前升序，点击切换降序"}
-            >
-              <ArrowDownUp className="h-3.5 w-3.5" />
-            </Button>
+            <div className="flex min-w-0 items-center gap-1">
+              <Select value={sortField} onValueChange={v => setSortField(v as SortField)}>
+                <SelectTrigger className="h-9 min-w-0 flex-1 sm:w-[122px] sm:flex-none text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="added">添加时间</SelectItem>
+                  <SelectItem value="queue">队列顺序</SelectItem>
+                  <SelectItem value="dlspeed">下载速度</SelectItem>
+                  <SelectItem value="upspeed">上传速度</SelectItem>
+                  <SelectItem value="progress">完成进度</SelectItem>
+                  <SelectItem value="size">文件体积</SelectItem>
+                  <SelectItem value="ratio">分享率</SelectItem>
+                  <SelectItem value="seeding_time">做种时长</SelectItem>
+                  <SelectItem value="name">种子名称</SelectItem>
+                  <SelectItem value="state">任务状态</SelectItem>
+                </SelectContent>
+              </Select>
+              <Button
+                size="icon-sm"
+                variant="outline"
+                className="h-9 w-9 shrink-0"
+                onClick={() => setSortDir(d => (d === "desc" ? "asc" : "desc"))}
+                title={sortDir === "desc" ? "当前降序，点击切换升序" : "当前升序，点击切换降序"}
+              >
+                <ArrowDownUp className="h-3.5 w-3.5" />
+              </Button>
+            </div>
           </div>
         </div>
       </Card>
@@ -1216,7 +1218,7 @@ export default function DownloaderConsole() {
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex w-full items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 sm:w-auto sm:flex-wrap sm:overflow-visible sm:pb-0">
             <Button
               size="xs"
               variant="outline"
@@ -1524,7 +1526,7 @@ export default function DownloaderConsole() {
                         <div className="line-clamp-2 break-all text-[13px] font-medium text-foreground">
                           {task.name}
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex w-full items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 sm:w-auto sm:flex-wrap sm:overflow-visible sm:pb-0">
                           <Badge variant={meta.badgeVariant} className="px-1.5 py-0 text-[10px]">
                             {meta.label}
                           </Badge>

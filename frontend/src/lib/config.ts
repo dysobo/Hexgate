@@ -445,6 +445,7 @@ const NON_STORAGE_PLUGIN_TYPES = new Set([
   "tg",
   "anime",
   "pt",
+  "dian115",
   "qbittorrent",
   "transmission",
 ])
@@ -951,6 +952,56 @@ export interface CloudDriverOption {
   value: string
   label: string
   kind: "115" | StorageType
+  aliases?: string[]
+  cookieCount?: number
+}
+
+const KNOWN_115_APP_SUFFIXES = [
+  "115 Android",
+  "115 iOS",
+  "115 iPad",
+  "115 客户端",
+  "115 桌面端",
+  "微信小程序",
+  "支付宝小程序",
+  "QAndroid",
+  "Android",
+  "网页版",
+  "iOS",
+  "TV",
+]
+
+export function extract115CookieUID(cookie: string | undefined): string {
+  if (!cookie) return ""
+  for (const part of cookie.split(";")) {
+    const idx = part.indexOf("=")
+    if (idx <= 0) continue
+    const key = part.slice(0, idx).trim()
+    if (key.toLowerCase() !== "uid") continue
+    const rawVal = part.slice(idx + 1).trim()
+    if (!rawVal) continue
+    const underscore = rawVal.indexOf("_")
+    const uid = (underscore > 0 ? rawVal.slice(0, underscore) : rawVal).trim()
+    if (uid) return uid
+  }
+  return ""
+}
+
+export function strip115CookieAppSuffix(name: string | undefined): string {
+  const trimmed = (name || "").trim()
+  if (!trimmed) return ""
+  const lower = trimmed.toLowerCase()
+  for (const suffix of KNOWN_115_APP_SUFFIXES) {
+    const lowerSuffix = suffix.toLowerCase()
+    if (!lower.endsWith(lowerSuffix)) continue
+    const prefixLen = trimmed.length - suffix.length
+    if (prefixLen <= 0) continue
+    const before = trimmed.slice(0, prefixLen)
+    if (!/[\s\t]$/.test(before)) continue
+    const cleaned = before.trim()
+    if (cleaned) return cleaned
+  }
+  return trimmed
 }
 
 export function listCloudDriverOptions(config: {
@@ -958,26 +1009,147 @@ export function listCloudDriverOptions(config: {
   plugins?: { instances?: Array<Pick<PluginInstance, "name" | "category" | "type" | "enabled" | "base_url">> }
 }): CloudDriverOption[] {
   const options: CloudDriverOption[] = []
-  ;(config.cookies?.main_cookies ?? []).forEach((entry, index) => {
+
+  type AccountGroup = {
+    uid: string
+    rawNames: string[]
+    aliases: string[]
+    aliasSet: Set<string>
+    cookieCount: number
+  }
+  const addAlias = (group: AccountGroup, value: string) => {
+    const v = value.trim()
+    if (!v) return
+    const key = v.toLowerCase()
+    if (group.aliasSet.has(key)) return
+    group.aliasSet.add(key)
+    group.aliases.push(v)
+  }
+
+  const groups: AccountGroup[] = []
+  const byUID = new Map<string, AccountGroup>()
+  const mainCookies = config.cookies?.main_cookies ?? []
+  let activeIdx = 0
+
+  mainCookies.forEach((entry, index) => {
     if (!entry.enabled || entry.cookie.trim() === "" || entry.cookie.includes("请填写")) return
-    const name = entry.name?.trim() || `cookie#${index + 1}`
+    const uid = extract115CookieUID(entry.cookie)
+    const rawName = entry.name?.trim() || ""
+    let group = uid ? byUID.get(uid) : undefined
+    if (group) {
+      group.cookieCount += 1
+      if (rawName) {
+        group.rawNames.push(rawName)
+        addAlias(group, rawName)
+      }
+      addAlias(group, `cookie:${activeIdx}`)
+      addAlias(group, `cookie:${index}`)
+      addAlias(group, `cookie#${index + 1}`)
+      activeIdx += 1
+      return
+    }
+    group = {
+      uid,
+      rawNames: rawName ? [rawName] : [],
+      aliases: [],
+      aliasSet: new Set<string>(),
+      cookieCount: 1,
+    }
+    if (rawName) addAlias(group, rawName)
+    addAlias(group, `cookie:${activeIdx}`)
+    addAlias(group, `cookie:${index}`)
+    addAlias(group, `cookie#${index + 1}`)
+    addAlias(group, `admin#${activeIdx + 1}`)
+    if (uid) {
+      addAlias(group, `uid:${uid}`)
+      addAlias(group, `cookie:uid:${uid}`)
+      byUID.set(uid, group)
+    }
+    groups.push(group)
+    activeIdx += 1
+  })
+
+  // Disabled sibling cookies sharing the same UID still map to the active account.
+  mainCookies.forEach(entry => {
+    if (entry.enabled && entry.cookie.trim() !== "" && !entry.cookie.includes("请填写")) return
+    const uid = extract115CookieUID(entry.cookie)
+    if (!uid) return
+    const group = byUID.get(uid)
+    const rawName = entry.name?.trim() || ""
+    if (group && rawName) {
+      addAlias(group, rawName)
+      const stripped = strip115CookieAppSuffix(rawName)
+      if (stripped) addAlias(group, stripped)
+    }
+  })
+
+  const strippedNames = groups.map((group, idx) => {
+    const rawPrimary = group.rawNames[0] || ""
+    return strip115CookieAppSuffix(rawPrimary) || `管理员账号 #${idx + 1}`
+  })
+  const nameCounts = new Map<string, number>()
+  strippedNames.forEach(name => {
+    const key = name.toLowerCase()
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1)
+  })
+
+  groups.forEach((group, idx) => {
+    let displayName = strippedNames[idx]
+    const rawPrimary = group.rawNames[0] || ""
+    if ((nameCounts.get(displayName.toLowerCase()) ?? 0) > 1) {
+      if (rawPrimary && rawPrimary.toLowerCase() !== displayName.toLowerCase()) {
+        displayName = rawPrimary
+      } else if (group.uid) {
+        displayName = `${displayName} (UID ${group.uid})`
+      }
+    }
+    addAlias(group, displayName)
     options.push({
-      value: name,
-      label: `${name}（115 Cookie）`,
+      value: displayName,
+      label: `${displayName}（115 账号）`,
       kind: "115",
+      aliases: group.aliases,
+      cookieCount: group.cookieCount,
     })
   })
+
   ;(config.plugins?.instances ?? []).forEach(entry => {
     if (!isPluginInstanceActive(entry)) return
     const kind = normalizePluginType(entry.type) || "webdav"
     const displayKind = kind === "openlist" ? "OpenList" : kind === "webdav" ? "WebDAV" : kind.toUpperCase()
+    const trimmedName = entry.name.trim()
     options.push({
-      value: entry.name.trim(),
-      label: `${entry.name.trim()}（${displayKind}）`,
+      value: trimmedName,
+      label: `${trimmedName}（${displayKind}）`,
       kind,
+      aliases: [trimmedName, `storage:${trimmedName}`, `plugin:${trimmedName}`],
     })
   })
   return options
+}
+
+export function resolveCloudDriverOptionValue(
+  options: CloudDriverOption[],
+  rawValue: string | undefined,
+): string {
+  const trimmed = (rawValue || "").trim()
+  if (!trimmed) return ""
+  const lower = trimmed.toLowerCase()
+  const exact = options.find(opt => opt.value.toLowerCase() === lower)
+  if (exact) return exact.value
+  const aliased = options.find(opt => opt.aliases?.some(alias => alias.toLowerCase() === lower))
+  if (aliased) return aliased.value
+  return trimmed
+}
+
+export function formatCloudDriverDisplayName(
+  options: CloudDriverOption[],
+  rawValue: string | undefined,
+  fallback: string,
+): string {
+  const trimmed = (rawValue || "").trim()
+  if (!trimmed) return fallback
+  return resolveCloudDriverOptionValue(options, trimmed)
 }
 
 export function formatSize(bytes: number): string {

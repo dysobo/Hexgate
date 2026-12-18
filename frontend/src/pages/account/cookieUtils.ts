@@ -81,6 +81,36 @@ export function getCookieInfoKey(type: CookieType, index: number) {
   return `${type}:${index}`
 }
 
+function fnv1aHex(input: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0")
+}
+
+/**
+ * 返回不随数组下标漂移的稳定缓存键：
+ * - 优先使用 115 纯数字 UID（`uid:<id>`），同账号多端共享同一份空间/资料缓存；
+ * - 无 UID 时按 Cookie 内容计算短指纹（`fp:<hash>`）；
+ * - 空 Cookie 时回退旧格式 `${type}:${index}`。
+ */
+export function getCookieStableInfoKey(
+  cookie: string | undefined,
+  fallbackType?: CookieType,
+  fallbackIndex?: number,
+): string {
+  const uid = extract115UserID(cookie)
+  if (uid) return `uid:${uid}`
+  const trimmed = (cookie || "").trim()
+  if (trimmed) return `fp:${fnv1aHex(trimmed)}`
+  if (fallbackType !== undefined && fallbackIndex !== undefined) {
+    return getCookieInfoKey(fallbackType, fallbackIndex)
+  }
+  return ""
+}
+
 export function getCookieLabel(type: CookieType, index: number, entry: CookieEntry) {
   if (entry.name) return entry.name
   return type === "guest_cookies" ? `访客 #${index + 1}` : `Cookie #${index + 1}`
@@ -99,6 +129,48 @@ export function extract115UserID(cookie: string | undefined): string {
   return match?.[1] ?? ""
 }
 
+export function extract115SSOEnt(cookie: string | undefined): string {
+  if (!cookie) return ""
+  const match = cookie.match(/(?:^|[;\s])UID=[0-9]+_([A-Za-z0-9]+)(?:_|;|\s|$)/i)
+  return match?.[1]?.toUpperCase() ?? ""
+}
+
+const SSOENT_APP_LABELS: Record<string, string> = {
+  A1: "网页版",
+  B1: "115 客户端",
+  D1: "115 iOS",
+  D2: "115 iOS",
+  D3: "115 iOS",
+  F1: "115 Android",
+  F2: "115 Android",
+  F3: "115 Android",
+  M1: "115 Android",
+  I1: "115 iPad",
+  H1: "TV",
+  T1: "TV",
+  R1: "微信小程序",
+  R2: "支付宝小程序",
+  Q1: "QAndroid",
+  Q2: "QAndroid",
+  Q3: "QAndroid",
+  P1: "115 桌面端",
+  P2: "115 桌面端",
+}
+
+export function inferAppLabelFromSSOEnt(ssoent: string | undefined): string {
+  const code = (ssoent || "").trim().toUpperCase()
+  if (!code) return ""
+  if (SSOENT_APP_LABELS[code]) return SSOENT_APP_LABELS[code]
+  if (code.startsWith("A")) return "网页版"
+  if (code.startsWith("D")) return "115 iOS"
+  if (code.startsWith("F") || code.startsWith("M")) return "115 Android"
+  if (code.startsWith("I")) return "115 iPad"
+  if (code.startsWith("H") || code.startsWith("T")) return "TV"
+  if (code.startsWith("R1")) return "微信小程序"
+  if (code.startsWith("R2")) return "支付宝小程序"
+  return ""
+}
+
 export function inferCookieAppLabel(name: string | undefined, cookie?: string): string {
   const cleanName = (name || "").trim()
   if (cleanName) {
@@ -111,14 +183,52 @@ export function inferCookieAppLabel(name: string | undefined, cookie?: string): 
     if (lower.includes("alipay")) return "支付宝小程序"
     if (lower.includes("ipad")) return "115 iPad"
   }
-  const uidSegment = cookie?.match(/(?:^|[;\s])UID=[0-9]+_([A-Za-z0-9]+)_/i)?.[1]?.toUpperCase()
-  if (uidSegment) {
-    if (uidSegment.startsWith("A1")) return "网页版"
-    if (uidSegment.startsWith("D1")) return "115 iOS"
-    if (uidSegment.startsWith("M1")) return "Android"
-    if (uidSegment.startsWith("T1") || uidSegment.startsWith("H1")) return "TV"
+  return inferAppLabelFromSSOEnt(extract115SSOEnt(cookie))
+}
+
+export interface DuplicateSSOEntConflict {
+  uid: string
+  ssoent: string
+  appLabel: string
+  indices: number[]
+}
+
+/** 返回条目列表中全部非空去重 115 UID（保持首次出现顺序） */
+export function detectDistinctCookieUIDs(entries: CookieEntry[]): string[] {
+  const seen = new Set<string>()
+  const uids: string[] = []
+  for (const entry of entries) {
+    const uid = extract115UserID(entry?.cookie)
+    if (uid && !seen.has(uid)) {
+      seen.add(uid)
+      uids.push(uid)
+    }
   }
-  return ""
+  return uids
+}
+
+/** 检测已启用的 Cookie 中是否存在同 115 UID + 同终端标识（ssoent）冲突（115 服务端会互踢下线） */
+export function detectDuplicateSSOEntConflicts(entries: CookieEntry[]): DuplicateSSOEntConflict[] {
+  const buckets = new Map<string, DuplicateSSOEntConflict>()
+  entries.forEach((entry, index) => {
+    if (!isSlotActive(entry)) return
+    const uid = extract115UserID(entry.cookie)
+    const ssoent = extract115SSOEnt(entry.cookie)
+    if (!uid || !ssoent) return
+    const key = `${uid}:${ssoent}`
+    const existing = buckets.get(key)
+    if (existing) {
+      existing.indices.push(index)
+      return
+    }
+    buckets.set(key, {
+      uid,
+      ssoent,
+      appLabel: inferAppLabelFromSSOEnt(ssoent) || ssoent,
+      indices: [index],
+    })
+  })
+  return Array.from(buckets.values()).filter(item => item.indices.length > 1)
 }
 
 export function maskCookiePreview(cookie: string | undefined): string {
@@ -179,7 +289,21 @@ export function resolveAccountInfoForIndices(
   type: CookieType,
   indices: number[],
   cookieAccountInfos: Record<string, AccountInfoData>,
+  entries?: CookieEntry[],
 ): AccountInfoData | null {
+  if (entries) {
+    // 优先按稳定键（uid:<id> 或 fp:<hash>）查询，避免删改重排顺序造成错位
+    const activeFirst = [
+      ...indices.filter(idx => isSlotActive(entries[idx])),
+      ...indices.filter(idx => !isSlotActive(entries[idx])),
+    ]
+    for (const idx of activeFirst) {
+      const stableKey = getCookieStableInfoKey(entries[idx]?.cookie)
+      if (stableKey && cookieAccountInfos[stableKey]) {
+        return cookieAccountInfos[stableKey]
+      }
+    }
+  }
   for (const idx of indices) {
     const info = cookieAccountInfos[getCookieInfoKey(type, idx)]
     if (info) return info
@@ -202,7 +326,7 @@ export function summarize115PoolCapacity(
 
   const mainOnline = mainCookies.filter(isSlotActive).length
   const mainIndices = mainCookies.map((_, i) => i)
-  const mainInfo = resolveAccountInfoForIndices("main_cookies", mainIndices, cookieAccountInfos)
+  const mainInfo = resolveAccountInfoForIndices("main_cookies", mainIndices, cookieAccountInfos, mainCookies)
   if (mainOnline > 0) {
     activeAccountCount += 1
     if (mainInfo && mainInfo.total_size > 0) {
@@ -216,6 +340,12 @@ export function summarize115PoolCapacity(
   let guestTotalSlots = 0
   let publicPoolCount = 0
   const boundUserIDs = new Set<string>()
+  const guestEntriesByIndex: CookieEntry[] = []
+  for (const group of guestGroups) {
+    for (const slot of group.slots) {
+      guestEntriesByIndex[slot.index] = slot.entry
+    }
+  }
 
   for (const group of guestGroups) {
     guestTotalSlots += group.slots.length
@@ -232,7 +362,7 @@ export function summarize115PoolCapacity(
       if (group.slots.some(s => Boolean(s.entry.load_balance_enabled))) {
         publicPoolCount += 1
       }
-      const info = resolveAccountInfoForIndices("guest_cookies", group.indices, cookieAccountInfos)
+      const info = resolveAccountInfoForIndices("guest_cookies", group.indices, cookieAccountInfos, guestEntriesByIndex)
       if (info && info.total_size > 0) {
         totalBytes += info.total_size
         usedBytes += info.used_size

@@ -117,7 +117,7 @@ export default function CredentialsDialog({
 
   const primary = slotItems[0].entry
   const indices = slotItems.map(item => item.index)
-  const info = resolveAccountInfoForIndices(target.type, indices, cookieAccountInfos)
+  const info = resolveAccountInfoForIndices(target.type, indices, cookieAccountInfos, cookies[target.type])
   const anyLoading = indices.some(idx => Boolean(loadingCookieInfo[getCookieInfoKey(target.type, idx)]))
   const activeSlots = slotItems.filter(item => isSlotActive(item.entry))
   const refreshIdx = activeSlots[0]?.index ?? slotItems[0].index

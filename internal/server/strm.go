@@ -309,6 +309,9 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 			}
 			return genErr
 		}
+		if stats != nil && stats.Failed == 0 && len(stats.Written) > 0 {
+			strmIncrementalTracker.RecordAddedEntries(resolved.Name, task.Path, outputDir, drv, entries)
+		}
 	} else if task.Path != "" {
 		outputRoot, _ := filepath.Abs(outputDir)
 		allowOrphanDelete := strmOutputTaskCount(cfg, outputRoot) <= 1
@@ -429,7 +432,22 @@ func runStrmTaskWithOptions(ctx context.Context, taskIndex int, entries []strm.M
 	}
 	shouldNotifyEmby := !stats.Incremental || stats.Created > 0 || stats.Overwritten > 0 || stats.RemovedStrm > 0 || stats.MetadataDownloaded > 0
 	if shouldNotifyEmby {
-		notifyEmbyStrmGenerated(cfg, outputDir)
+		if stats.Incremental && len(stats.Written) > 0 {
+			notifiedDirs := make(map[string]bool)
+			for _, w := range stats.Written {
+				fullPath := filepath.Join(outputDir, filepath.FromSlash(w.StrmRelPath))
+				dir := filepath.Dir(fullPath)
+				if !notifiedDirs[dir] {
+					notifiedDirs[dir] = true
+					notifyEmbyStrmGenerated(cfg, dir)
+				}
+			}
+		} else {
+			notifyEmbyStrmGenerated(cfg, outputDir)
+		}
+		if resolved.StorageType == "" || strings.EqualFold(resolved.StorageType, "115") {
+			getHexPoolManager().TriggerAsyncSync()
+		}
 	}
 	emitStrmCompletionLog("success", taskIndex, task, outputDir, resolved.Name, resolved.StorageType, stats, nil)
 	return nil

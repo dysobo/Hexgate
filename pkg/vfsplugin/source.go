@@ -30,6 +30,9 @@ type SourceItem struct {
 	DownloadFactor *float64 `json:"download_factor,omitempty"`
 	HitAndRun      *bool    `json:"hit_and_run,omitempty"`
 	FilesHint      []string `json:"files_hint,omitempty"`
+	RequiresUnlock bool     `json:"requires_unlock,omitempty"`
+	UnlockCost     int      `json:"unlock_cost,omitempty"`
+	Unlocked       bool     `json:"unlocked,omitempty"`
 }
 
 // SourceSearchRequest queries a source plugin instance for matching resources.
@@ -66,20 +69,26 @@ type SourceDetailRequest struct {
 	DetailURL  string `json:"detail_url,omitempty"`
 }
 
-// SourcePayloadRequest asks a source plugin to fetch a binary payload (e.g. .torrent bytes).
+// SourcePayloadRequest asks a source plugin to fetch a binary payload (e.g. .torrent bytes)
+// or lazily unlock a protected cloud share / offline link.
 type SourcePayloadRequest struct {
-	ExternalID  string `json:"external_id,omitempty"`
-	DownloadURL string `json:"download_url,omitempty"`
+	ExternalID      string `json:"external_id,omitempty"`
+	DownloadURL     string `json:"download_url,omitempty"`
+	AllowPaidUnlock bool   `json:"allow_paid_unlock,omitempty"`
 }
 
-// SourcePayloadResponse carries a downloaded torrent/magnet payload from a source plugin.
+// SourcePayloadResponse carries a downloaded torrent/magnet payload or lazily unlocked link from a source plugin.
 type SourcePayloadResponse struct {
-	Kind       string `json:"kind"` // "torrent" | "magnet" | "link"
-	PayloadB64 string `json:"payload_b64,omitempty"`
-	Magnet     string `json:"magnet,omitempty"`
-	InfoHash   string `json:"info_hash,omitempty"`
-	FileName   string `json:"file_name,omitempty"`
-	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	Kind            string `json:"kind"` // "torrent" | "magnet" | "link"
+	PayloadB64      string `json:"payload_b64,omitempty"`
+	Magnet          string `json:"magnet,omitempty"`
+	URL             string `json:"url,omitempty"`
+	ReceiveCode     string `json:"receive_code,omitempty"`
+	InfoHash        string `json:"info_hash,omitempty"`
+	FileName        string `json:"file_name,omitempty"`
+	SizeBytes       int64  `json:"size_bytes,omitempty"`
+	CostPoints      int    `json:"cost_points,omitempty"`
+	AlreadyUnlocked bool   `json:"already_unlocked,omitempty"`
 }
 
 // DiagnoseCheck represents one individual check inside a plugin self-diagnosis report.

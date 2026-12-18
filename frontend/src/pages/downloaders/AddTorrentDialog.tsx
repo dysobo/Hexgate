@@ -217,8 +217,8 @@ export default function AddTorrentDialog({
                 value: "torrent",
                 label: (
                   <span className="inline-flex items-center gap-1.5">
-                    <FileUp className="h-3.5 w-3.5" />
-                    种子文件 (.torrent)
+                    <FileUp className="h-3.5 w-3.5 shrink-0" />
+                    <span>种子文件<span className="hidden sm:inline"> (.torrent)</span></span>
                   </span>
                 ),
               },
@@ -380,8 +380,8 @@ export default function AddTorrentDialog({
             </div>
           )}
 
-          <div className="flex items-center justify-between rounded-xl border border-border bg-card/70 px-3.5 py-2.5">
-            <div>
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card/70 px-3.5 py-2.5">
+            <div className="min-w-0 flex-1">
               <div className="text-xs font-medium text-foreground">添加后先保持暂停</div>
               <div className="text-[11px] text-muted-foreground">便于先勾选需要的文件后再开始下载</div>
             </div>

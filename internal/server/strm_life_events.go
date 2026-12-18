@@ -350,37 +350,17 @@ func pollSingle115AccountLifeEvents(ctx context.Context, cfg *gcfg.Config, group
 
 	res.NewEvents = len(freshChanges)
 
-	// 触发对应 STRM 任务增量同步（若当前已有任务在跑则延迟留待下次轮询，避免丢失事件）
-	triggered := make([]int, 0, len(group.taskIdxs))
-	allBusy := true
-	for _, taskIdx := range group.taskIdxs {
-		if tryStartLifeEventStrmSync(taskIdx) {
-			triggered = append(triggered, taskIdx)
-			allBusy = false
-		}
-	}
-	if allBusy && len(group.taskIdxs) > 0 {
-		st.LastPollAt = &now
-		_ = store.StrmLifeEvents.UpsertState(store.DB, st)
-		return res
-	}
-
-	// 注意：仅在成功触发下游任务后记录已处理事件并推进游标
-	if len(freshChanges) > 0 {
-		processed := make([]database.StrmLifeEventProcessed, 0, len(freshChanges))
-		for _, ch := range freshChanges {
-			if ch.EventID <= 0 {
-				continue
+	// 触发该 115 账号下所有绑定 STRM 任务的增量同步：
+	// 1. 不再提前 MarkProcessedBatch（否则下游 strmIncrementalTracker 的 FilterUnprocessedEvents
+	//    会把刚拉到的事件全部当作“已处理”吞掉导致 0 变更）；由各任务消费后按任务作用域各自落账；
+	// 2. 使用排队执行而非全局单槽 TryLock，避免同一账号配置多个 STRM 任务时除第 1 个外全部饥饿丢事件。
+	triggered := append([]int(nil), group.taskIdxs...)
+	if len(triggered) > 0 {
+		go func(taskIdxs []int) {
+			for _, taskIdx := range taskIdxs {
+				_ = runQueuedStrmTask(context.Background(), taskIdx)
 			}
-			processed = append(processed, database.StrmLifeEventProcessed{
-				AccountKey: group.accountKey,
-				EventID:    strconv.FormatInt(ch.EventID, 10),
-				EventKind:  string(ch.Kind),
-				RemoteID:   ch.RemoteID,
-				FileName:   ch.Name,
-			})
-		}
-		_ = store.StrmLifeEvents.MarkProcessedBatch(store.DB, processed)
+		}(triggered)
 	}
 
 	st.BindingGeneration = gen

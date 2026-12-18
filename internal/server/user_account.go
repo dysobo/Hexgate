@@ -463,21 +463,34 @@ func normalizeGuestCookieBindings(cfg *gcfg.Config) bool {
 		return false
 	}
 	changed := false
-	assigned := make(map[string]bool)
+	// Allow sibling GuestCookies sharing the same 115 UID to keep identical bound_emby_users
+	// (multi-terminal rotation/failover for one personal guest account), while still enforcing
+	// exclusive Emby user ownership across distinct 115 accounts.
+	assignedOwner := make(map[string]string)
 	for i := range cfg.Cookies.GuestCookies {
 		entry := &cfg.Cookies.GuestCookies[i]
 		originalBound := entry.BoundEmbyUsers
 		originalPersonal := entry.PersonalTransferEnabled
 
+		ownerKey := ""
+		if uid := cookie115UserID(entry.Cookie); uid != "" {
+			ownerKey = "uid:" + uid
+		} else {
+			ownerKey = fmt.Sprintf("slot:%d", i)
+		}
+
 		seenInCookie := make(map[string]bool)
 		bound := make([]gcfg.BoundEmbyUser, 0, len(originalBound))
 		for _, user := range originalBound {
 			id := strings.TrimSpace(user.ID)
-			if id == "" || seenInCookie[id] || assigned[id] {
+			if id == "" || seenInCookie[id] {
+				continue
+			}
+			if existingOwner, taken := assignedOwner[id]; taken && existingOwner != ownerKey {
 				continue
 			}
 			seenInCookie[id] = true
-			assigned[id] = true
+			assignedOwner[id] = ownerKey
 			bound = append(bound, gcfg.BoundEmbyUser{
 				ID:   id,
 				Name: strings.TrimSpace(user.Name),

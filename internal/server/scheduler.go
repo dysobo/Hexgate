@@ -310,10 +310,14 @@ func reloadCronScheduler() {
 func registerPendingDeletionScheduler() {
 	if _, err := cronScheduler.AddFunc("0 15 * * * *", func() {
 		cfg, cfgErr := gcfg.Load(configPath)
-		if cfgErr != nil || !cfg.Emby.DelayedDeleteEnabled {
+		if cfgErr != nil {
 			return
 		}
-		_, _ = runDuePendingDeletions(context.Background(), cfg, true)
+		onlySource := ""
+		if !cfg.Emby.DelayedDeleteEnabled {
+			onlySource = "subscription_upgrade"
+		}
+		_, _ = runDuePendingDeletionsFiltered(context.Background(), cfg, true, onlySource)
 	}); err != nil {
 		hexlog.New("error", "emby", "cron.register_failed").
 			Narrative("注册延迟回收定时清理任务失败").

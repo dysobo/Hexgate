@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115"
 	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/models"
 	"go.uber.org/zap"
 )
@@ -223,14 +224,44 @@ func (p *Plugin115) pickLeastRecentlyUsedGuest() *poolGuestEntry {
 	return ordered[0]
 }
 
-func (p *Plugin115) pickGuestForUserKey(userKey string) *poolGuestEntry {
+func (p *Plugin115) pickGuestsForUserKey(userKey string) []*poolGuestEntry {
 	userKey = strings.TrimSpace(userKey)
 	if userKey == "" {
 		return nil
 	}
 	p.poolMu.RLock()
-	defer p.poolMu.RUnlock()
-	return p.personalGuests[userKey]
+	group := append([]*poolGuestEntry(nil), p.personalGuests[userKey]...)
+	p.poolMu.RUnlock()
+	if len(group) <= 1 {
+		if len(group) == 1 && group[0] != nil {
+			p.guestUseMu.Lock()
+			p.guestLastUsed[group[0].name] = time.Now()
+			p.guestUseMu.Unlock()
+		}
+		return group
+	}
+	p.guestUseMu.Lock()
+	defer p.guestUseMu.Unlock()
+	sort.SliceStable(group, func(i, j int) bool {
+		busyI := p.hasActivePlaybackForAccount(group[i].name)
+		busyJ := p.hasActivePlaybackForAccount(group[j].name)
+		if busyI != busyJ {
+			return !busyI
+		}
+		return p.guestLastUsed[group[i].name].Before(p.guestLastUsed[group[j].name])
+	})
+	if group[0] != nil {
+		p.guestLastUsed[group[0].name] = time.Now()
+	}
+	return group
+}
+
+func (p *Plugin115) pickGuestForUserKey(userKey string) *poolGuestEntry {
+	group := p.pickGuestsForUserKey(userKey)
+	if len(group) == 0 {
+		return nil
+	}
+	return group[0]
 }
 
 func (p *Plugin115) findDriverEntry(name string) *poolDriverEntry {
@@ -675,6 +706,15 @@ func (p *Plugin115) disableRuntimeCookie(entry *poolDriverEntry, cause error) {
 		return
 	}
 	p.poolMu.Lock()
+	if len(p.driverEntries) <= 1 {
+		p.poolMu.Unlock()
+		if p.logger != nil {
+			p.logger.Warn("唯一主 115 Cookie 遇到风控阻断，保留运行并依赖 UID 冷却恢复",
+				zap.String("account", entry.name),
+				zap.Error(cause))
+		}
+		return
+	}
 	removed := false
 	next := make([]*poolDriverEntry, 0, len(p.driverEntries))
 	for _, current := range p.driverEntries {
@@ -683,6 +723,15 @@ func (p *Plugin115) disableRuntimeCookie(entry *poolDriverEntry, cause error) {
 			continue
 		}
 		next = append(next, current)
+	}
+	if removed && len(next) == 0 {
+		p.poolMu.Unlock()
+		if p.logger != nil {
+			p.logger.Warn("唯一主 115 Cookie 遇到风控阻断，保留运行并依赖 UID 冷却恢复",
+				zap.String("account", entry.name),
+				zap.Error(cause))
+		}
+		return
 	}
 	if removed {
 		p.driverEntries = next
@@ -700,24 +749,35 @@ func (p *Plugin115) disableRuntimeCookieByAccount(accountName, reason string) {
 	if accountName == "" {
 		return
 	}
+	isRiskBlock := p115.IsRiskBlockDisableReason(reason)
 	p.poolMu.Lock()
 	removed := false
+	skippedLastMain := false
 	next := make([]*poolDriverEntry, 0, len(p.driverEntries))
+	matchedMain := make([]*poolDriverEntry, 0, 1)
 	for _, current := range p.driverEntries {
-		if current != nil && (current.name == accountName || current.configName == accountName) {
-			removed = true
-			p.recordDisabledLocked(firstNonEmptyString(current.instanceID, current.name))
+		if current != nil && (current.name == accountName || current.configName == accountName || current.instanceID == accountName) {
+			matchedMain = append(matchedMain, current)
 			continue
 		}
 		next = append(next, current)
 	}
-	if removed {
-		p.driverEntries = next
+	if len(matchedMain) > 0 {
+		if isRiskBlock && len(next) == 0 {
+			// 唯一主 Cookie 遇到风控阻断（如 HTTP 405）时仅触发 UID 冷却，不永久摘除。
+			skippedLastMain = true
+		} else {
+			p.driverEntries = next
+			for _, m := range matchedMain {
+				p.recordDisabledLocked(firstNonEmptyString(m.instanceID, m.name))
+			}
+			removed = true
+		}
 	}
 	nextGuests := make([]*poolGuestEntry, 0, len(p.guestEntries))
 	guestRemoved := false
 	for _, g := range p.guestEntries {
-		if g != nil && (g.name == accountName || g.configName == accountName) {
+		if g != nil && (g.name == accountName || g.configName == accountName || g.instanceID == accountName) {
 			guestRemoved = true
 			p.recordDisabledLocked(firstNonEmptyString(g.instanceID, g.name))
 			continue
@@ -728,14 +788,32 @@ func (p *Plugin115) disableRuntimeCookieByAccount(accountName, reason string) {
 		p.guestEntries = nextGuests
 		removed = true
 	}
-	for userKey, g := range p.personalGuests {
-		if g != nil && (g.name == accountName || g.configName == accountName) {
-			delete(p.personalGuests, userKey)
-			p.recordDisabledLocked(firstNonEmptyString(g.instanceID, g.name))
-			removed = true
+	for userKey, group := range p.personalGuests {
+		nextGroup := make([]*poolGuestEntry, 0, len(group))
+		groupChanged := false
+		for _, g := range group {
+			if g != nil && (g.name == accountName || g.configName == accountName || g.instanceID == accountName) {
+				p.recordDisabledLocked(firstNonEmptyString(g.instanceID, g.name))
+				groupChanged = true
+				removed = true
+				continue
+			}
+			nextGroup = append(nextGroup, g)
+		}
+		if groupChanged {
+			if len(nextGroup) == 0 {
+				delete(p.personalGuests, userKey)
+			} else {
+				p.personalGuests[userKey] = nextGroup
+			}
 		}
 	}
 	p.poolMu.Unlock()
+	if skippedLastMain && p.logger != nil {
+		p.logger.Warn("唯一主 115 Cookie 遇到风控阻断，已跳过自动禁用并依赖冷却恢复",
+			zap.String("account", accountName),
+			zap.String("reason", reason))
+	}
 	if removed {
 		if p.logger != nil {
 			p.logger.Warn("115 账号因风控或 Cookie 失效已自动禁用", zap.String("account", accountName), zap.String("reason", reason))

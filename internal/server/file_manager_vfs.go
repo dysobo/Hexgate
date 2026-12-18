@@ -53,11 +53,14 @@ func managedCloudStorages(cfg *gcfg.Config) []gin.H {
 	items := make([]gin.H, 0)
 	for _, acc := range managed115Accounts(cfg) {
 		items = append(items, gin.H{
-			"id":          acc.ID,
-			"name":        acc.Name,
-			"driver_name": acc.Name,
-			"type":        string(vfs.Kind115),
-			"role":        acc.Role,
+			"id":           acc.ID,
+			"name":         acc.Name,
+			"driver_name":  acc.Name,
+			"type":         string(vfs.Kind115),
+			"role":         acc.Role,
+			"uid":          acc.UID,
+			"cookie_count": acc.CookieCount,
+			"aliases":      acc.Aliases,
 		})
 	}
 	for _, inst := range cfg.ActivePluginInstances() {
@@ -86,6 +89,28 @@ func resolveManagedCloudDriver(requestedName string) (*managedCloudDriver, error
 }
 
 func resolveManagedCloudDriverWithConfig(cfg *gcfg.Config, requestedName string) (*managedCloudDriver, error) {
+	raw := strings.TrimSpace(requestedName)
+	if raw != "" && !strings.HasPrefix(raw, "storage:") && !strings.HasPrefix(raw, "plugin:") {
+		if cfg != nil {
+			if inst := cfg.FindPluginInstance(raw); inst == nil || gcfg.NormalizePluginStorageType(inst.Type) == string(vfs.Kind115) {
+				if acc := findManaged115Account(cfg, raw); acc != nil {
+					dd, err := dualdriver.NewCookie115DualDriver(acc.Name, acc.Entry.Cookie, cfg.Cookies.QPS, "")
+					if err != nil {
+						return nil, err
+					}
+					if err := dd.LoginCheck(); err != nil {
+						return nil, fmt.Errorf("115 Cookie 登录失败 [%s]: %w", acc.Name, err)
+					}
+					return &managedCloudDriver{
+						Driver:   dd,
+						CacheKey: acc.ID,
+						Name:     acc.Name,
+						Type:     string(vfs.Kind115),
+					}, nil
+				}
+			}
+		}
+	}
 	res, err := dualdriver.ResolveConfiguredDriver(cfg, requestedName, dualdriver.ResolveOptions{
 		AllowDefault: true,
 	})

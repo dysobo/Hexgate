@@ -141,10 +141,22 @@ type Uploader struct {
 	logger     *zap.SugaredLogger
 	store      *database.Store
 
-	mu         sync.Mutex
-	manifestMu sync.Mutex
-	running    map[int]context.CancelFunc
-	progress   map[int]*TaskProgress
+	mu                  sync.Mutex
+	manifestMu          sync.Mutex
+	running             map[int]context.CancelFunc
+	progress            map[int]*TaskProgress
+	strmRunner          func(ctx context.Context, taskIndex int, remotePaths []string) error
+	onUploadDirComplete func(ctx context.Context, driverName, remoteDir string)
+}
+
+func (u *Uploader) SetPostUploadHooks(
+	strmRunner func(ctx context.Context, taskIndex int, remotePaths []string) error,
+	onUploadDirComplete func(ctx context.Context, driverName, remoteDir string),
+) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.strmRunner = strmRunner
+	u.onUploadDirComplete = onUploadDirComplete
 }
 
 type remotePathIndex struct {
@@ -294,13 +306,25 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 				return buildCookieDriver(active)
 			}
 		}
+		if acc := cfg.FindLogicalMain115Account(requested); acc != nil {
+			return buildCookieDriver(acc.Entry)
+		}
+		for _, openAcc := range activeOpenAccounts {
+			if strings.EqualFold(strings.TrimSpace(openAcc.Name), requested) {
+				return nil, fmt.Errorf("115 开放平台账号「%s」暂不支持文件上传，请改用 115 Cookie 账号或 WebDAV/OpenList 网盘存储", openAcc.Name)
+			}
+		}
 		return nil, fmt.Errorf("上传任务指定的网盘驱动不可用: %s", requested)
 	}
 
-	totalDrivers := len(activeCookies) + len(activeOpenAccounts)
-	if totalDrivers == 0 {
+	// 当前 Open115 插件实例尚未实现 VFS 写/上传接口（CapUploadStream/CapVFSWrite），
+	// 不将其混入自动轮询上传池，避免随机抽中后在深层报 ErrCodeUnsupported。
+	if len(activeCookies) == 0 {
 		if storage := cfg.FirstActiveStoragePlugin(); storage != nil {
 			return buildStorageDriver(*storage)
+		}
+		if len(activeOpenAccounts) > 0 {
+			return nil, fmt.Errorf("当前仅配置了 115 开放平台（Open115）账号，暂不支持文件上传，请配置 115 Cookie 账号或 WebDAV/OpenList 网盘存储")
 		}
 		return nil, fmt.Errorf("没有可用的 115 账号或 WebDAV/OpenList 网盘存储")
 	}
@@ -308,25 +332,9 @@ func (u *Uploader) getDriverForTask(taskIndex int) (UploadDriver, error) {
 	if driverIndex < 0 {
 		driverIndex = 0
 	}
-	driverIndex %= totalDrivers
+	driverIndex %= len(activeCookies)
 
-	if driverIndex < len(activeCookies) {
-		return buildCookieDriver(activeCookies[driverIndex])
-	}
-
-	acc := activeOpenAccounts[driverIndex-len(activeCookies)]
-	clientID := cfg.Open115.ClientID
-	if clientID == "" {
-		clientID = "100195135"
-	}
-	dd, err := dualdriver.NewOpen115DualDriver(clientID, acc.Name, acc.RefreshToken, acc.AccessToken, acc.ExpiresIn, acc.TokenObtainedAt, cfg.Cookies.QPS)
-	if err != nil {
-		return nil, err
-	}
-	if err := dd.LoginCheck(); err != nil {
-		return nil, fmt.Errorf("115 开放平台登录失败: %w", err)
-	}
-	return dd, nil
+	return buildCookieDriver(activeCookies[driverIndex])
 }
 
 type uploadDirResolver interface {
@@ -1788,12 +1796,26 @@ func (u *Uploader) generateStrmIfNeeded(ctx context.Context, drv UploadDriver, t
 	remotePath := uploadRemoteFilePath(task.RemotePath, relPath)
 	storageName, storageType := driverStorageMeta(drv)
 	matches := matchingUploadStrmTasksForDriver(cfg, remotePath, task, storageName, storageType)
+	u.mu.Lock()
+	strmRunner := u.strmRunner
+	onUploadDir := u.onUploadDirComplete
+	u.mu.Unlock()
+
 	if len(matches) == 0 {
+		if onUploadDir != nil {
+			go onUploadDir(context.Background(), firstNonEmptyUpload(storageName, task.DriverName), task.RemotePath)
+		}
 		u.logger.Warnf("[%s] 上传后的远程路径未匹配任何启用的 STRM 任务，跳过生成: %s", task.Name, remotePath)
 		return
 	}
 
 	for _, match := range matches {
+		if strmRunner != nil {
+			if err := strmRunner(ctx, match.Index, []string{remotePath}); err != nil {
+				u.logger.Warnf("[%s] 排队生成 STRM 失败，任务 #%d (%s): %v", task.Name, match.Index, match.Task.Name, err)
+			}
+			continue
+		}
 		resolvedName, resolvedType := resolveUploadStrmTargetStorage(cfg, match.Task, storageName, storageType)
 		taskPickCode := pickCode
 		if !isCustomVFSStorage(resolvedType) && strmTaskUsesPickCode(match.Task) && taskPickCode == "" {
@@ -1909,6 +1931,12 @@ func (u *Uploader) shouldDeferNormalUploadPickCode(task gcfg.UploadTask, pending
 }
 
 func (u *Uploader) runMatchedStrmTask(ctx context.Context, drv uploadStrmGenerateDriver, cfg *gcfg.Config, task gcfg.StrmTask, uploadTaskName string, taskIndex int, storageName, storageType string) error {
+	u.mu.Lock()
+	strmRunner := u.strmRunner
+	u.mu.Unlock()
+	if strmRunner != nil {
+		return strmRunner(ctx, taskIndex, nil)
+	}
 	outputDir := task.OutputDir
 	if outputDir == "" {
 		outputDir = cfg.Strm.OutputDir
@@ -2105,6 +2133,12 @@ func resolveUploadStrmTargetStorage(cfg *gcfg.Config, strmTask gcfg.StrmTask, fa
 }
 
 func matchingUploadStrmTasksForDriver(cfg *gcfg.Config, remotePath string, uploadTask gcfg.UploadTask, storageName, storageType string) []uploadStrmTaskMatch {
+	if cfg != nil && uploadTask.StrmTaskIndex > 0 && uploadTask.StrmTaskIndex < len(cfg.Strm.Tasks) {
+		explicit := cfg.Strm.Tasks[uploadTask.StrmTaskIndex]
+		if explicit.Enabled {
+			return []uploadStrmTaskMatch{{Index: uploadTask.StrmTaskIndex, Task: explicit}}
+		}
+	}
 	allMatches := matchingUploadStrmTasks(cfg, remotePath)
 	if len(allMatches) == 0 {
 		return nil
@@ -2122,7 +2156,7 @@ func matchingUploadStrmTasksForDriver(cfg *gcfg.Config, remotePath string, uploa
 	filtered := make([]uploadStrmTaskMatch, 0, len(allMatches))
 	for _, match := range allMatches {
 		strmReq := strings.TrimSpace(match.Task.DriverName)
-		if strmReq != "" && uploadReq != "" && !strings.EqualFold(strmReq, uploadReq) {
+		if strmReq != "" && uploadReq != "" && !strings.EqualFold(strmReq, uploadReq) && (cfg == nil || !cfg.SameLogical115Account(strmReq, uploadReq)) {
 			continue
 		}
 		filtered = append(filtered, match)
@@ -2134,6 +2168,15 @@ func isRemotePathWithin(path, root string) bool {
 	path = normalizeRemotePath(path)
 	root = normalizeRemotePath(root)
 	return root != "" && (path == root || strings.HasPrefix(path, root+"/"))
+}
+
+func firstNonEmptyUpload(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func formatCooldown(d time.Duration) string {

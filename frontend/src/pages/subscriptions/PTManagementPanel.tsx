@@ -97,7 +97,7 @@ export function PTPolicySummaryStrip({
           </span>
         </span>
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {onOpenCustomAdapters && (
           <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={onOpenCustomAdapters}>
             <Code2 className="mr-1.5 h-3.5 w-3.5" />
@@ -469,8 +469,9 @@ export function PTPolicyDrawer({
               value: "policy",
               label: (
                 <span className="inline-flex items-center gap-1.5">
-                  <Rss className="h-3.5 w-3.5" />
-                  RSS 与找种策略
+                  <Rss className="hidden sm:inline h-3.5 w-3.5" />
+                  <span className="sm:hidden">RSS 策略</span>
+                  <span className="hidden sm:inline">RSS 与找种策略</span>
                 </span>
               ),
             },
@@ -478,7 +479,7 @@ export function PTPolicyDrawer({
               value: "cookiecloud",
               label: (
                 <span className="inline-flex items-center gap-1.5">
-                  <Cloud className="h-3.5 w-3.5" />
+                  <Cloud className="hidden sm:inline h-3.5 w-3.5" />
                   CookieCloud
                 </span>
               ),
@@ -487,8 +488,9 @@ export function PTPolicyDrawer({
               value: "extension",
               label: (
                 <span className="inline-flex items-center gap-1.5">
-                  <Puzzle className="h-3.5 w-3.5" />
-                  浏览器扩展
+                  <Puzzle className="hidden sm:inline h-3.5 w-3.5" />
+                  <span className="sm:hidden">扩展同步</span>
+                  <span className="hidden sm:inline">浏览器扩展</span>
                 </span>
               ),
             },
@@ -570,16 +572,16 @@ export function PTPolicyDrawer({
 
               <div className="space-y-1.5 p-3.5">
                 <Label className="text-xs">被动 RSS / Feed 轮询间隔（分钟）</Label>
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2.5">
                   <Input
                     type="number"
                     min={1}
                     max={1440}
-                    className="h-8 w-28 text-xs"
+                    className="h-9 sm:h-8 w-28 shrink-0 text-xs"
                     value={feedPollInterval}
                     onChange={e => setFeedPollInterval(e.target.value)}
                   />
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="min-w-0 text-[11px] text-muted-foreground">
                     默认 20 分钟；未被引用的站点及追平空窗期自动休眠，支持 ETag / 304 缓存
                   </span>
                 </div>
@@ -698,9 +700,9 @@ export function PTPolicyDrawer({
         ) : (
           <div className="space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5">
-              <div className="flex items-center gap-2.5">
-                <KeyRound className="h-4 w-4 text-primary" />
-                <div>
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                <div className="min-w-0">
                   <p className="font-medium text-foreground">
                     浏览器扩展同步令牌{" "}
                     {syncConfig?.extension_has_token ? (
@@ -799,7 +801,7 @@ export function PTPolicyDrawer({
         {lastReport && (
           <div className="space-y-2 rounded-xl border border-border bg-muted/30 p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
                 <span className="font-medium text-foreground">
                   {lastReport.dry_run ? "试运行预览结果" : "最近一次同步结果"}（{lastReport.source === "cookiecloud" ? "CookieCloud" : "浏览器扩展"}）

@@ -30,8 +30,8 @@ function isRemoteFolderPickerDropdown(target: EventTarget | null) {
 
 const DialogContent = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Content>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>
->(({ className, children, onFocusOutside, onInteractOutside, onPointerDownOutside, ...props }, ref) => (
+  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & { hideClose?: boolean }
+>(({ className, children, hideClose = false, onFocusOutside, onInteractOutside, onPointerDownOutside, ...props }, ref) => (
   <DialogPortal>
     <DialogOverlay />
     <DialogPrimitive.Content
@@ -56,23 +56,25 @@ const DialogContent = React.forwardRef<
         onPointerDownOutside?.(event)
       }}
       className={cn(
-        "fixed left-[50%] top-[50%] z-[1020] grid grid-cols-1 w-[calc(100vw-1.5rem)] max-w-2xl translate-x-[-50%] translate-y-[-50%] gap-4 rounded-[22px] border border-[var(--hg-hairline-strong)] bg-[hsl(var(--bg-card))] p-4 sm:p-6 text-foreground shadow-[var(--hg-shadow-elevated)] duration-150 max-h-[88dvh] overflow-y-auto overscroll-contain",
+        "fixed left-[50%] top-[50%] z-[1020] grid grid-cols-1 [&>*]:min-w-0 w-[calc(100vw-1.5rem)] max-w-2xl translate-x-[-50%] translate-y-[-50%] gap-4 rounded-[22px] border border-[var(--hg-hairline-strong)] bg-[hsl(var(--bg-card))] p-4 sm:p-6 text-foreground shadow-[var(--hg-shadow-elevated)] duration-150 max-h-[88dvh] overflow-y-auto overscroll-contain",
         className
       )}
       {...props}
     >
       {children}
-      <DialogPrimitive.Close className="absolute right-4 top-4 flex h-7 w-7 items-center justify-center rounded-full bg-secondary/80 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus:outline-none">
-        <X className="h-3.5 w-3.5" />
-        <span className="sr-only">关闭</span>
-      </DialogPrimitive.Close>
+      {!hideClose && (
+        <DialogPrimitive.Close className="absolute right-4 top-4 flex h-7 w-7 items-center justify-center rounded-full bg-secondary/80 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus:outline-none">
+          <X className="h-3.5 w-3.5" />
+          <span className="sr-only">关闭</span>
+        </DialogPrimitive.Close>
+      )}
     </DialogPrimitive.Content>
   </DialogPortal>
 ))
 DialogContent.displayName = DialogPrimitive.Content.displayName
 
 const DialogHeader = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
-  <div className={cn("flex flex-col space-y-1.5 text-left pr-6", className)} {...props} />
+  <div className={cn("flex min-w-0 flex-col space-y-1.5 text-left pr-9", className)} {...props} />
 )
 DialogHeader.displayName = "DialogHeader"
 

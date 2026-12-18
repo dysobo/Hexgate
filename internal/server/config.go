@@ -94,6 +94,10 @@ func putConfig(c *gin.Context) {
 		return
 	}
 	normalizeGuestCookieBindings(&req.Data)
+	// HexPool sharing scope is locked to configured 115 STRM task paths.
+	req.Data.HexPool.PublishDriver = ""
+	req.Data.HexPool.PublishMode = ""
+	req.Data.HexPool.PublishDirs = nil
 
 	expectedRev := strings.TrimSpace(c.GetHeader(configRevisionHeader))
 	if expectedRev == "" {

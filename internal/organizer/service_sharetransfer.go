@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
@@ -45,6 +46,10 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 		}
 		pendingSnapshots = []database.ShareTransferSnapshot{*pending}
 	} else {
+		// Unhinted scheduled/manual scan: protect top-level entries owned by unfinished
+		// MediaPipelineJobs (pending debounce, running, failed, or needs_review) so they
+		// are never stolen and re-identified blindly by filename.
+		s.excludeProtectedPipelineTopLevels(ctx, cleanRemotePath(task.SourcePath), taskIndex, root)
 		var err error
 		pendingSnapshots, err = s.store.ListPendingShareTransferSnapshots(cleanRemotePath(task.SourcePath), taskIndex)
 		if err != nil {
@@ -84,6 +89,9 @@ func (s *Service) applyShareTransferOriginalNameFilter(ctx context.Context, drv 
 		currentFiles = append(currentFiles, files...)
 	}
 	if len(currentFiles) == 0 {
+		for _, pending := range pendingSnapshots {
+			_ = s.store.CompleteShareTransferSnapshot(pending.ID, "", 0, 0)
+		}
 		return nil, nil
 	}
 	names := make([]string, 0, len(currentFiles))
@@ -203,6 +211,60 @@ func extractShareTransferFiles(root *treeNode, topLevel []string, mediaExts map[
 		return files[i].Path < files[j].Path
 	})
 	return files
+}
+
+func (s *Service) excludeProtectedPipelineTopLevels(ctx context.Context, savePath string, taskIndex int, root *treeNode) int {
+	if s == nil || s.store == nil || root == nil || len(root.Children) == 0 {
+		return 0
+	}
+	// Automatically expire ancient stale snapshots (>24h) so dead snapshots never permanently mask folders.
+	_, _ = s.store.ExpireStaleShareTransferSnapshots(24 * time.Hour)
+	protectedSnaps, err := s.store.ListProtectedPipelineSnapshots(savePath, taskIndex)
+	if err != nil || len(protectedSnaps) == 0 {
+		return 0
+	}
+	protectedNames := make(map[string]bool)
+	for _, snap := range protectedSnaps {
+		if snap.PipelineJobID > 0 && s.store.MediaPipelineJobs != nil {
+			if job, jErr := s.store.GetMediaPipelineJob(snap.PipelineJobID); jErr == nil && job != nil {
+				switch job.Status {
+				case database.MediaPipelineStatusSucceeded, database.MediaPipelineStatusFailed, database.MediaPipelineStatusCancelled:
+					// Terminal jobs should not permanently block top-level folder names; release stale snapshot.
+					_ = s.store.FailShareTransferSnapshot(snap.ID)
+					continue
+				}
+			}
+		}
+		topLevel, dErr := decodeStringList(snap.TopLevelJSON)
+		if dErr != nil {
+			continue
+		}
+		for _, name := range topLevel {
+			if trimmed := strings.Trim(name, "/"); trimmed != "" {
+				protectedNames[trimmed] = true
+			}
+		}
+	}
+	if len(protectedNames) == 0 {
+		return 0
+	}
+	kept := root.Children[:0]
+	excluded := make([]string, 0)
+	for _, child := range root.Children {
+		if child != nil && protectedNames[child.Name] {
+			excluded = append(excluded, child.Name)
+			continue
+		}
+		kept = append(kept, child)
+	}
+	root.Children = kept
+	if len(excluded) > 0 {
+		s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_locked_pipeline").
+			Narrative("无提示巡检已跳过 %d 个受锁定媒体流水线保护的项目，防止失去订阅 TMDB 身份导致误识别", len(excluded)).
+			Metric("保护跳过", fmt.Sprintf("%d 项", len(excluded))).
+			Group("保护项", hexlog.Mono("条目", strings.Join(excluded, ", "))))
+	}
+	return len(excluded)
 }
 
 func retainShareTransferTopLevel(root *treeNode, topLevel []string) int {

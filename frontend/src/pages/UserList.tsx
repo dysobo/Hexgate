@@ -408,7 +408,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
               <span className="ml-1 text-[11px] opacity-75 tabular-nums">{groups.length}</span>
             </button>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button size="xs" variant="outline" onClick={() => setInvitesOpen(true)}>
               <Link2 className="h-3.5 w-3.5" />
               邀请链接
@@ -434,7 +434,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
               统一管理 Emby 用户的到期时间、并发 IP 阈值、用户组、启停封禁与播放历史
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <SegmentedControl<Tab>
               value={tab}
               options={[
@@ -533,7 +533,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                           <UserAvatar user={user} />
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
-                              <span className="truncate text-[13.5px]">{displayName(user)}</span>
+                              <span className="max-w-full truncate text-[13.5px]">{displayName(user)}</span>
                               {user.is_disabled ? (
                                 <Badge variant="destructive">已封号</Badge>
                               ) : user.is_expired && !user.never_expires ? (
@@ -786,7 +786,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                         <Button size="xs" variant="outline" onClick={() => applyGroup(group, "never")}>永不过期</Button>
                         <Button size="xs" variant="outline" onClick={() => applyGroup(group, "clear")}>清除到期</Button>
                       </div>
-                      <div className="grid gap-2 sm:grid-cols-3">
+                      <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
                         <div className="flex items-center gap-1.5">
                           <Input className="h-8 min-w-0 flex-1" type="number" value={groupDays[group.id] || ""} onChange={e => setGroupDays(p => ({ ...p, [group.id]: e.target.value }))} placeholder="加天数" />
                           <Button size="xs" variant="outline" className="h-8 shrink-0" onClick={() => applyGroup(group, "add")}>增加</Button>
@@ -820,7 +820,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
         {detailUser && (
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button size="xs" variant={detailTab === "overview" ? "default" : "ghost"} onClick={() => setDetailTab("overview")}>
                   概览与设置
                 </Button>
@@ -838,7 +838,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                 <div className="divide-y divide-border/70 rounded-xl border border-border bg-card">
                   <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
                     <span className="text-muted-foreground">Emby 启用状态</span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Switch
                         checked={!detailUser.is_disabled}
                         disabled={busy === `status:${detailUser.emby_user_id}` || !isCurrentEmbyUser(detailUser)}
@@ -899,7 +899,7 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
                 {/* IP Threshold Editor */}
                 <div className="space-y-2 rounded-xl border border-border bg-secondary/25 p-4">
                   <Label htmlFor="detail-ip" className="text-xs font-semibold">并发 IP 阈值</Label>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Input
                       id="detail-ip"
                       type="number"

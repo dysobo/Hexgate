@@ -2,7 +2,9 @@ package organizer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/Qoo-330ml/Hexgate/internal/database"
@@ -22,37 +24,136 @@ func normalizeForMatch(s string) string {
 }
 
 func (s *Service) lookupDownloadHistoryHint(fileName, mediaType string) *downloadHistoryHint {
-	type downloadHistoryRow struct {
-		TMDBID       int    `gorm:"column:tmdb_id"`
-		MediaType    string `gorm:"column:media_type"`
-		TorrentTitle string `gorm:"column:torrent_title"`
-	}
-	var rows []downloadHistoryRow
-	tx := s.store.DB.Table("download_history").
-		Where("tmdb_id > 0 AND torrent_title != ''")
-	if wantType := normalizedMediaType(mediaType); wantType != "" {
-		tx = tx.Where("media_type = ?", wantType)
-	}
-	if err := tx.
-		Order("created_at DESC").
-		Limit(200).
-		Find(&rows).Error; err != nil {
+	if s == nil || s.store == nil || s.store.DB == nil {
 		return nil
 	}
+	wantType := normalizedMediaType(mediaType)
 	normalizedFile := normalizeForMatch(fileName)
-	if len([]rune(normalizedFile)) < 4 {
+	baseFile := strings.TrimSpace(filepath.Base(fileName))
+	normalizedBase := normalizeForMatch(baseFile)
+	if len([]rune(normalizedFile)) < 4 && len([]rune(normalizedBase)) < 4 {
 		return nil
 	}
-	for _, row := range rows {
-		normalizedTitle := normalizeForMatch(row.TorrentTitle)
-		if len([]rune(normalizedTitle)) < 4 {
-			continue
+
+	// 1. Check recent locked MediaPipelineJobs & their ShareTransferSnapshots for an exact top-level or file match.
+	if s.store.DB.Migrator().HasTable(&database.MediaPipelineJob{}) && s.store.DB.Migrator().HasTable(&database.ShareTransferSnapshot{}) {
+		type pipelineSnapshotRow struct {
+			TMDBID       int    `gorm:"column:tmdb_id"`
+			MediaType    string `gorm:"column:media_type"`
+			TopLevelJSON string `gorm:"column:top_level_json"`
+			FilesJSON    string `gorm:"column:files_json"`
 		}
-		if strings.Contains(normalizedFile, normalizedTitle) || (len([]rune(normalizedFile)) >= 8 && strings.Contains(normalizedTitle, normalizedFile)) {
-			return &downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType}
+		var rows []pipelineSnapshotRow
+		tx := s.store.DB.Table("share_transfer_snapshots AS s").
+			Select("j.tmdb_id, j.media_type, s.top_level_json, s.files_json").
+			Joins("JOIN media_pipeline_jobs AS j ON j.id = s.pipeline_job_id").
+			Where("j.tmdb_id > 0 AND j.media_type IN ?", []string{"movie", "tv"})
+		if wantType != "" {
+			tx = tx.Where("j.media_type = ?", wantType)
+		}
+		if err := tx.Order("s.created_at DESC, s.id DESC").Limit(200).Find(&rows).Error; err == nil {
+			for _, row := range rows {
+				if snapshotRowMatchesFile(row.TopLevelJSON, row.FilesJSON, baseFile, normalizedBase, normalizedFile) {
+					return &downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType}
+				}
+			}
+		}
+	}
+
+	// 2. Check recent subscription delivery attempts linked to a resource candidate title and TMDB media item.
+	if s.store.DB.Migrator().HasTable(&database.SubscriptionAttempt{}) &&
+		s.store.DB.Migrator().HasTable(&database.ResourceCandidate{}) &&
+		s.store.DB.Migrator().HasTable(&database.Subscription{}) &&
+		s.store.DB.Migrator().HasTable(&database.MediaItem{}) {
+		type attemptHistoryRow struct {
+			TMDBID         int    `gorm:"column:tmdb_id"`
+			MediaType      string `gorm:"column:media_type"`
+			CandidateTitle string `gorm:"column:candidate_title"`
+		}
+		var rows []attemptHistoryRow
+		tx := s.store.DB.Table("subscription_attempts AS a").
+			Select("m.tmdb_id AS tmdb_id, m.kind AS media_type, c.title AS candidate_title").
+			Joins("JOIN subscriptions AS sub ON sub.id = a.subscription_id").
+			Joins("JOIN media_items AS m ON m.id = sub.media_item_id").
+			Joins("JOIN resource_candidates AS c ON c.id = a.candidate_id").
+			Where("m.tmdb_id > 0 AND c.title != '' AND a.status != ?", database.AttemptStatusFailed)
+		if wantType != "" {
+			tx = tx.Where("m.kind = ?", wantType)
+		}
+		if err := tx.Order("a.created_at DESC, a.id DESC").Limit(200).Find(&rows).Error; err == nil {
+			for _, row := range rows {
+				if titleMatchesFileName(row.CandidateTitle, normalizedFile) {
+					return &downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType}
+				}
+			}
+		}
+	}
+
+	// 3. Legacy download_history table fallback when present.
+	if s.store.DB.Migrator().HasTable("download_history") {
+		type downloadHistoryRow struct {
+			TMDBID       int    `gorm:"column:tmdb_id"`
+			MediaType    string `gorm:"column:media_type"`
+			TorrentTitle string `gorm:"column:torrent_title"`
+		}
+		var rows []downloadHistoryRow
+		tx := s.store.DB.Table("download_history").
+			Where("tmdb_id > 0 AND torrent_title != ''")
+		if wantType != "" {
+			tx = tx.Where("media_type = ?", wantType)
+		}
+		if err := tx.
+			Order("created_at DESC").
+			Limit(200).
+			Find(&rows).Error; err == nil {
+			for _, row := range rows {
+				if titleMatchesFileName(row.TorrentTitle, normalizedFile) {
+					return &downloadHistoryHint{TMDBID: row.TMDBID, MediaType: row.MediaType}
+				}
+			}
 		}
 	}
 	return nil
+}
+
+func titleMatchesFileName(rawTitle, normalizedFile string) bool {
+	if len([]rune(normalizedFile)) < 4 {
+		return false
+	}
+	normalizedTitle := normalizeForMatch(rawTitle)
+	if len([]rune(normalizedTitle)) < 4 {
+		return false
+	}
+	return strings.Contains(normalizedFile, normalizedTitle) || (len([]rune(normalizedFile)) >= 8 && strings.Contains(normalizedTitle, normalizedFile))
+}
+
+func snapshotRowMatchesFile(topLevelJSON, filesJSON, baseFile, normalizedBase, normalizedFile string) bool {
+	if topLevel, err := decodeStringList(topLevelJSON); err == nil {
+		for _, top := range topLevel {
+			trimmed := strings.Trim(top, "/")
+			if trimmed == "" {
+				continue
+			}
+			if strings.EqualFold(trimmed, baseFile) || normalizeForMatch(trimmed) == normalizedBase || normalizeForMatch(trimmed) == normalizedFile {
+				return true
+			}
+		}
+	}
+	if strings.TrimSpace(filesJSON) != "" {
+		var files []shareTransferOriginalFile
+		if err := json.Unmarshal([]byte(filesJSON), &files); err == nil {
+			for _, f := range files {
+				name := strings.TrimSpace(f.Name)
+				if name == "" {
+					continue
+				}
+				if strings.EqualFold(name, baseFile) || normalizeForMatch(name) == normalizedBase {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // resolveMediaMatch 优先使用订阅传递的 TMDB ID hint 识别媒体，其次从 download_history 表按文件名匹配，最后回退到 TMDB 搜索

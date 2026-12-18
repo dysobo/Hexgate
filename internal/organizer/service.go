@@ -40,20 +40,24 @@ type RunStatus struct {
 }
 
 type RunResult struct {
-	StrmPaths     []string
-	StrmEntries   []strm.MediaEntry
-	PipelineJobID uint
-	MediaType     string
-	TMDBID        int
+	StrmPaths      []string
+	StrmEntries    []strm.MediaEntry
+	PipelineJobID  uint
+	MediaType      string
+	TMDBID         int
+	ProcessedCount int
+	SkippedCount   int
+	FailedCount    int
 }
 
 type MediaHint struct {
-	Context       MediaContext
-	TMDBID        int
-	MediaType     string
-	SeasonNumber  *int
-	SnapshotID    uint
-	PipelineJobID uint
+	Context           MediaContext
+	TMDBID            int
+	MediaType         string
+	SeasonNumber      *int
+	SnapshotID        uint
+	PipelineJobID     uint
+	OverwriteExisting bool
 }
 
 func (hint *MediaHint) effectiveContext() MediaContext {
@@ -122,7 +126,7 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 	}
 
 	if task.TaskType == "local" {
-		return RunResult{}, s.RunLocalTaskAndHint(ctx, index, hint)
+		return s.runLocalTaskWithResultAndHint(ctx, index, hint)
 	}
 
 	resolvedDrv, err := s.resolveDualDriverForTaskWithOverride(cfg, index, "")
@@ -247,6 +251,11 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 	}
 	taskDisplayName := firstNonEmptyOrg(task.Name, fmt.Sprintf("#%d", index))
 	if task.DryRun {
+		if shareCtx != nil && s.store != nil {
+			for _, snapID := range shareCtx.snapshotIDs {
+				_ = s.store.FailShareTransferSnapshot(snapID)
+			}
+		}
 		elapsed := time.Since(startTime).Round(time.Millisecond)
 		planSummary := hexlog.SummarizeCounts(
 			hexlog.CountPart{Label: "计划重命名", Count: plannedRenames, Unit: "项"},
@@ -307,6 +316,12 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 				}
 			}
 		}
+	} else if shareCtx != nil && s.store != nil {
+		// Release unfinished snapshots on failure so failed batches do not permanently block
+		// future scans of the same top-level folder name.
+		for _, snapID := range shareCtx.snapshotIDs {
+			_ = s.store.FailShareTransferSnapshot(snapID)
+		}
 	}
 	for i := range strmEntries {
 		strmEntries[i].MediaType = mediaContext.MediaType
@@ -317,6 +332,9 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 	}
 	elapsed := time.Since(startTime).Round(time.Millisecond)
 	completeLevel := "success"
+	if stats.failed > 0 {
+		completeLevel = "error"
+	}
 	changeSummary := hexlog.SummarizeCounts(
 		hexlog.CountPart{Label: "重命名", Count: stats.renamed, Unit: "项"},
 		hexlog.CountPart{Label: "归档移动", Count: stats.moved, Unit: "项"},
@@ -372,9 +390,20 @@ func (s *Service) RunTaskWithResultAndHint(ctx context.Context, index int, hint 
 		Data("skipped", stats.skipped).
 		Data("failed", stats.failed).
 		Data("duration", hexlog.FormatDuration(elapsed)))
-	result := RunResult{StrmPaths: strmPathsFromEntries(strmEntries), StrmEntries: strmEntries, MediaType: mediaContext.MediaType, TMDBID: mediaContext.TMDBID}
+	result := RunResult{
+		StrmPaths:      strmPathsFromEntries(strmEntries),
+		StrmEntries:    strmEntries,
+		MediaType:      mediaContext.MediaType,
+		TMDBID:         mediaContext.TMDBID,
+		ProcessedCount: stats.processed,
+		SkippedCount:   stats.skipped,
+		FailedCount:    stats.failed,
+	}
 	if hint != nil {
 		result.PipelineJobID = hint.PipelineJobID
+	}
+	if stats.failed > 0 && len(strmEntries) == 0 && (mediaContext.IsLocked() || (hint != nil && hint.PipelineJobID > 0)) {
+		return result, fmt.Errorf("整理执行失败（失败 %d 项，无成功入库文件）", stats.failed)
 	}
 	return result, nil
 }

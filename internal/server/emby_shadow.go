@@ -336,6 +336,26 @@ func runEmbyShadowSync(reason string, full bool) {
 		mode = "全量"
 	}
 	emitEmbyShadowSyncLog(mode, firstNonEmpty(reason, "自动"), result)
+	if result.Saved > 0 || result.Stale > 0 {
+		go reconcileActiveSubscriptionsFromEmby()
+	}
+}
+
+func reconcileActiveSubscriptionsFromEmby() {
+	if store == nil {
+		return
+	}
+	if !subscriptionTickMu.TryLock() {
+		return
+	}
+	defer subscriptionTickMu.Unlock()
+	svc, err := newSubscriptionServiceForRequest()
+	if err != nil || svc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, _ = svc.ReconcileAllActiveSubscriptions(ctx)
 }
 
 func emitEmbyShadowSyncLog(mode, trigger string, result embyShadowSyncResult) {

@@ -353,7 +353,20 @@ func (s *stateStore) UpsertGuestFile(rec guestFileRecord) {
 }
 
 func (s *stateStore) ListGuestFilesUnderPath(driverName, targetDir string) []guestFileRecord {
-	if s == nil || driverName == "" {
+	return s.ListGuestFilesUnderPathByKeys([]string{driverName}, targetDir)
+}
+
+func (s *stateStore) ListGuestFilesUnderPathByKeys(driverNames []string, targetDir string) []guestFileRecord {
+	if s == nil || len(driverNames) == 0 {
+		return nil
+	}
+	keySet := make(map[string]struct{}, len(driverNames))
+	for _, name := range driverNames {
+		if name = strings.TrimSpace(name); name != "" {
+			keySet[name] = struct{}{}
+		}
+	}
+	if len(keySet) == 0 {
 		return nil
 	}
 	cleanDir := clean115Path(targetDir)
@@ -365,11 +378,18 @@ func (s *stateStore) ListGuestFilesUnderPath(driverName, targetDir string) []gue
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []guestFileRecord
+	seenFileIDs := make(map[string]struct{})
 	for _, rec := range s.guestFiles {
-		if rec.DriverName != driverName || rec.IsDir {
+		if _, ok := keySet[rec.DriverName]; !ok || rec.IsDir {
 			continue
 		}
 		if prefix == "" || strings.HasPrefix(rec.Path, prefix) || rec.ParentPath == cleanDir {
+			if rec.FileID != "" {
+				if _, dup := seenFileIDs[rec.FileID]; dup {
+					continue
+				}
+				seenFileIDs[rec.FileID] = struct{}{}
+			}
 			out = append(out, rec)
 		}
 	}
@@ -377,7 +397,20 @@ func (s *stateStore) ListGuestFilesUnderPath(driverName, targetDir string) []gue
 }
 
 func (s *stateStore) DeleteGuestFilesByIDs(driverName string, fileIDs []string) {
-	if s == nil || driverName == "" || len(fileIDs) == 0 {
+	s.DeleteGuestFilesByIDsForKeys([]string{driverName}, fileIDs)
+}
+
+func (s *stateStore) DeleteGuestFilesByIDsForKeys(driverNames []string, fileIDs []string) {
+	if s == nil || len(driverNames) == 0 || len(fileIDs) == 0 {
+		return
+	}
+	keySet := make(map[string]struct{}, len(driverNames))
+	for _, name := range driverNames {
+		if name = strings.TrimSpace(name); name != "" {
+			keySet[name] = struct{}{}
+		}
+	}
+	if len(keySet) == 0 {
 		return
 	}
 	idSet := make(map[string]struct{}, len(fileIDs))
@@ -386,7 +419,7 @@ func (s *stateStore) DeleteGuestFilesByIDs(driverName string, fileIDs []string) 
 	}
 	s.mu.Lock()
 	for k, rec := range s.guestFiles {
-		if rec.DriverName != driverName {
+		if _, ok := keySet[rec.DriverName]; !ok {
 			continue
 		}
 		if _, ok := idSet[rec.FileID]; ok {

@@ -9,6 +9,7 @@ import { Separator } from "@/components/ui/separator"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableCell, TableHead, TableHeaderCell, TableRow, TableWrap } from "@/components/ui/table"
 import { apiFetch } from "@/lib/utils"
+import { strip115CookieAppSuffix } from "@/lib/config"
 import { usePolling } from "@/lib/usePolling"
 import { uiStyles } from "@/lib/ui-style"
 import {
@@ -337,7 +338,7 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                               </Badge>
                             )}
                             {task.driver_name?.trim() && (
-                              <Badge variant="outline">{task.driver_name.trim()}</Badge>
+                              <Badge variant="outline">{strip115CookieAppSuffix(task.driver_name) || task.driver_name.trim()}</Badge>
                             )}
                             {task.generate_strm && task.enabled && (
                               <Badge variant="blue">STRM</Badge>
@@ -351,18 +352,18 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
                           </div>
                         </div>
                       </div>
-                      <div className="flex w-full items-center justify-between gap-2 sm:w-auto sm:justify-end shrink-0">
+                      <div className="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-2 sm:w-auto sm:flex-nowrap sm:justify-end shrink-0">
                         {progress && progress.total > 0 ? (
-                          <div className="flex items-center gap-2.5 sm:gap-3 text-xs sm:mr-2 tabular-nums">
-                            <span className="text-success">✓ {progress.completed}</span>
-                            <span className="text-warning">⊘ {progress.skipped}</span>
-                            <span className="text-destructive">✗ {progress.failed}</span>
-                            <span className="text-muted-foreground">
+                          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 sm:gap-3 text-xs sm:mr-2 tabular-nums">
+                            <span className="whitespace-nowrap text-success">✓ {progress.completed}</span>
+                            <span className="whitespace-nowrap text-warning">⊘ {progress.skipped}</span>
+                            <span className="whitespace-nowrap text-destructive">✗ {progress.failed}</span>
+                            <span className="whitespace-nowrap text-muted-foreground">
                               {progress.completed + progress.skipped + progress.failed}/{progress.total}
                             </span>
                           </div>
                         ) : <span className="sm:hidden" />}
-                        <div className="flex items-center gap-1.5">
+                        <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:ml-0">
                         {isRunning ? (
                           <Button
                             variant="outline"

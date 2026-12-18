@@ -36,6 +36,55 @@ func TestManaged115AccountsIncludesAdminAndGuestWithDistinctIDs(t *testing.T) {
 	}
 }
 
+func TestManaged115AccountsDeduplicatesSameUIDCookies(t *testing.T) {
+	cfg := &gcfg.Config{
+		Cookies: gcfg.CookiesConfig{
+			MainCookies: []gcfg.CookieEntry{
+				{Name: "Qoo 微信小程序", Enabled: true, Cookie: "UID=89231102_R1_1; CID=1"},
+				{Name: "Qoo 网页版", Enabled: true, Cookie: "UID=89231102_A1_2; CID=2"},
+				{Name: "Qoo 115 iOS", Enabled: false, Cookie: "UID=89231102_D1_3; CID=3"},
+			},
+			GuestCookies: []gcfg.CookieEntry{
+				{Name: "小号A QAndroid", Enabled: true, Cookie: "UID=4012988_Q1_1; CID=4"},
+				{Name: "小号A TV", Enabled: true, Cookie: "UID=4012988_T1_2; CID=5"},
+			},
+		},
+	}
+
+	accounts := managed115Accounts(cfg)
+	if len(accounts) != 2 {
+		t.Fatalf("accounts = %d, want 2: %+v", len(accounts), accounts)
+	}
+	if accounts[0].Name != "Qoo" || accounts[0].Role != "admin" || accounts[0].CookieCount != 2 {
+		t.Fatalf("unexpected admin account: %+v", accounts[0])
+	}
+	if accounts[1].Name != "小号A" || accounts[1].Role != "guest" || accounts[1].CookieCount != 2 {
+		t.Fatalf("unexpected guest account: %+v", accounts[1])
+	}
+
+	// Clean name, sibling cookie name, disabled sibling name, and legacy cookie index all resolve.
+	for _, query := range []string{"Qoo", "Qoo 网页版", "Qoo 115 iOS", "cookie:0", "cookie:1", accounts[0].ID} {
+		acc := findManaged115Account(cfg, query)
+		if acc == nil || acc.Name != "Qoo" {
+			t.Fatalf("findManaged115Account(%q) = %+v, want Qoo", query, acc)
+		}
+	}
+
+	// Search meta storages & configured accounts & folder browser refs also deduplicate / failover cleanly.
+	metaStorages := collectSearchMetaStorages(cfg, nil)
+	if len(metaStorages) != 1 || metaStorages[0].Name != "Qoo" {
+		t.Fatalf("collectSearchMetaStorages = %+v, want 1 deduplicated Qoo storage", metaStorages)
+	}
+	configured := buildConfiguredAccounts(cfg)
+	if len(configured) != 1 || configured[0].Name != "Qoo" {
+		t.Fatalf("buildConfiguredAccounts = %+v, want 1 deduplicated Qoo account", configured)
+	}
+	refs := findFolderBrowserDriverRefs(cfg, "Qoo")
+	if len(refs) != 2 {
+		t.Fatalf("findFolderBrowserDriverRefs(Qoo) = %d refs, want 2 active sibling cookies for failover", len(refs))
+	}
+}
+
 func TestFindManaged115AccountDefaultsToFirstActiveCookie(t *testing.T) {
 	cfg := &gcfg.Config{
 		Cookies: gcfg.CookiesConfig{

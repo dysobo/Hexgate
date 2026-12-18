@@ -30,7 +30,7 @@ COPY downloaders/ ./downloaders/
 ARG TARGETOS=linux
 ARG TARGETARCH
 
-# caddy、server、hexpool 与外置三域插件均使用纯静态/标准编译，核心与插件二进制完全解耦
+# caddy、server 与外置三域插件均使用纯静态/标准编译，核心与插件二进制完全解耦
 # 说明: caddy 是开源框架无需混淆；server 高度依赖 GORM（反射读结构体字段名
 # 和 struct tag 生成 SQL），garble 会混淆字段名/标签导致数据库迁移失败
 RUN --mount=type=cache,target=/root/.cache/go-build \
@@ -43,17 +43,13 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     -o /out/server ./cmd/server/
 
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    GOWORK=off CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" \
-    -o /out/hexpool ./cmd/hexpool/
-
-RUN --mount=type=cache,target=/root/.cache/go-build \
     set -e; \
     mkdir -p /out/drivers /out/sources /out/downloaders && \
-    for drv in webdav openlist 115; do \
+    for drv in webdav openlist 115 123pan guangyapan alipan cloud189; do \
         (cd "drivers/${drv}" && GOWORK=off go mod download && \
          CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o "/out/drivers/hexgate-driver-${drv}" .); \
     done && \
-    for src in pansou tg anime pt; do \
+    for src in pansou tg anime pt dian115; do \
         (cd "sources/${src}" && GOWORK=off go mod download && \
          CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o "/out/sources/hexgate-source-${src}" .); \
     done && \
@@ -79,7 +75,6 @@ ENV TZ=Asia/Shanghai \
 
 COPY --from=go-builder /out/caddy /usr/local/bin/caddy
 COPY --from=go-builder /out/server /usr/local/bin/hexgate-server
-COPY --from=go-builder /out/hexpool /usr/local/bin/hexpool
 COPY --from=go-builder /out/drivers/ /app/plugins/drivers/
 COPY --from=go-builder /out/sources/ /app/plugins/sources/
 COPY --from=go-builder /out/downloaders/ /app/plugins/downloaders/

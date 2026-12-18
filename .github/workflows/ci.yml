@@ -43,7 +43,7 @@ jobs:
 
       - name: 校验纯内核依赖树
         run: |
-          bad=$(GOWORK=off go list -deps ./cmd/server ./cmd/caddy ./cmd/hexpool | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh" || true)
+          bad=$(GOWORK=off go list -deps ./cmd/server ./cmd/caddy | grep -E "driver115|driver115open|webdav|openlist|aliyun-oss|crypt2go|aead/ecdh|go-123pan|guangyaclient-go" || true)
           if [ -n "$bad" ]; then
             echo "发现非内核驱动依赖："
             echo "$bad"
@@ -58,7 +58,7 @@ jobs:
 
       - name: 构建外置插件（存储/资源源/下载器）
         run: |
-          for drv in webdav openlist 115; do
+          for drv in webdav openlist 115 123pan guangyapan alipan cloud189; do
             GOWORK=off go build -C "drivers/${drv}" ./...
             GOWORK=off go vet -C "drivers/${drv}" ./...
           done
@@ -78,7 +78,7 @@ jobs:
         run: |
           GOWORK=off go test -race -count=1 ./...
           GOWORK=off go test -C pkg/vfsplugin -race -count=1 ./...
-          for drv in webdav openlist 115; do
+          for drv in webdav openlist 115 123pan guangyapan alipan cloud189; do
             GOWORK=off go test -C "drivers/${drv}" -race -count=1 ./...
           done
           for src in pansou tg anime pt; do

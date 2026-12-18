@@ -605,7 +605,7 @@ func isSourcePluginForProxyInheritance(inst gcfg.PluginInstance, normType string
 
 func isKnownSourcePluginType(normType string) bool {
 	switch strings.ToLower(strings.TrimSpace(normType)) {
-	case "tg", "pansou", "anime", "pt":
+	case "tg", "pansou", "anime", "pt", "dian115":
 		return true
 	default:
 		return false

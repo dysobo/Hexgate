@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -199,12 +200,49 @@ func (s *Service) ReconcileSubscription(sub *database.Subscription, media *datab
 		existingMap[unitKey{Season: row.SeasonNumber, Episode: row.EpisodeNumber}] = row
 	}
 
-	// Load Emby shadow episodes for TV shows so already-owned episodes immediately mark fulfilled.
+	// Load Emby shadow episodes for TV shows and Emby library lookup for movies,
+	// plus successful OrganizerRecords so already-organized media are never re-downloaded.
 	embyOwned := map[unitKey]database.EmbyShadowEpisode{}
 	if media.Kind == "tv" && s.store.EmbyShadowEpisodes != nil {
 		if shadowEps, err := s.store.EmbyShadowEpisodes.ListEpisodes(s.store.DB, media.TMDBID, 0); err == nil {
 			for _, ep := range shadowEps {
 				embyOwned[unitKey{Season: ep.SeasonNumber, Episode: ep.EpisodeNumber}] = ep
+			}
+		}
+	} else if media.Kind == "movie" && media.TMDBID > 0 {
+		if lookup, ok := s.delivery.(LibraryLookupBackend); ok && lookup != nil {
+			lookupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			exists, lErr := lookup.MovieInEmbyLibrary(lookupCtx, media.TMDBID)
+			cancel()
+			if lErr == nil && exists {
+				embyOwned[unitKey{Season: 0, Episode: 0}] = database.EmbyShadowEpisode{
+					TMDBID: media.TMDBID,
+				}
+			}
+		}
+	}
+
+	orgOwned := map[unitKey]string{}
+	if media.TMDBID > 0 && s.store.DB != nil && s.store.DB.Migrator().HasTable(&database.OrganizerRecord{}) {
+		var orgRows []database.OrganizerRecord
+		if err := s.store.DB.Where("tmdb_id = ? AND media_type = ? AND status = ?", media.TMDBID, media.Kind, "success").
+			Order("updated_at DESC, id DESC").Limit(500).Find(&orgRows).Error; err == nil {
+			for _, rec := range orgRows {
+				p := strings.TrimSpace(rec.CurrentPath)
+				if p == "" {
+					p = strings.TrimSpace(rec.TargetPath)
+				}
+				if media.Kind == "movie" {
+					k := unitKey{Season: 0, Episode: 0}
+					if _, exists := orgOwned[k]; !exists {
+						orgOwned[k] = p
+					}
+				} else if rec.Season >= 0 && rec.Episode > 0 {
+					k := unitKey{Season: rec.Season, Episode: rec.Episode}
+					if _, exists := orgOwned[k]; !exists {
+						orgOwned[k] = p
+					}
+				}
 			}
 		}
 	}
@@ -231,8 +269,25 @@ func (s *Service) ReconcileSubscription(sub *database.Subscription, media *datab
 			if sh, owned := embyOwned[key]; owned {
 				row.Status = database.WantedStatusFulfilled
 				row.EmbySynced = true
-				row.CurrentFilePath = sh.Path
+				if sh.Path != "" {
+					row.CurrentFilePath = sh.Path
+				}
 				row.FulfilledAt = &now
+				changed = true
+			} else if orgPath, owned := orgOwned[key]; owned {
+				row.Status = database.WantedStatusFulfilled
+				if orgPath != "" {
+					row.CurrentFilePath = orgPath
+				}
+				row.FulfilledAt = &now
+				changed = true
+			}
+		} else if inExpected && row.Status == database.WantedStatusFulfilled && !row.EmbySynced {
+			if sh, owned := embyOwned[key]; owned {
+				row.EmbySynced = true
+				if row.CurrentFilePath == "" && sh.Path != "" {
+					row.CurrentFilePath = sh.Path
+				}
 				changed = true
 			}
 		}
@@ -263,6 +318,10 @@ func (s *Service) ReconcileSubscription(sub *database.Subscription, media *datab
 			row.EmbySynced = true
 			row.CurrentFilePath = sh.Path
 			row.FulfilledAt = &now
+		} else if orgPath, owned := orgOwned[key]; owned {
+			row.Status = database.WantedStatusFulfilled
+			row.CurrentFilePath = orgPath
+			row.FulfilledAt = &now
 		}
 		toSave = append(toSave, row)
 	}
@@ -285,6 +344,37 @@ func (s *Service) ReconcileSubscription(sub *database.Subscription, media *datab
 	// 4. Sync episode schedule obligations (with reschedule tracking) & movie phased schedule.
 	s.SyncScheduleObligations(sub, media, seasons, allWanted)
 	return allWanted, nil
+}
+
+// ReconcileAllActiveSubscriptions reconciles every non-paused subscription against Emby
+// shadow/library state and OrganizerRecords (called after Emby shadow sync or webhooks).
+func (s *Service) ReconcileAllActiveSubscriptions(ctx context.Context) (int, error) {
+	if s == nil || s.store == nil || s.store.DB == nil {
+		return 0, nil
+	}
+	subs, err := s.store.Subscriptions.ListSubscriptions(s.store.DB, "")
+	if err != nil {
+		return 0, err
+	}
+	reconciled := 0
+	for i := range subs {
+		if ctx != nil && ctx.Err() != nil {
+			return reconciled, ctx.Err()
+		}
+		sub := &subs[i]
+		if sub.Status == database.SubscriptionStatusPaused {
+			continue
+		}
+		media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
+		if mErr != nil || media == nil {
+			continue
+		}
+		seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, media.ID)
+		if _, rErr := s.ReconcileSubscription(sub, media, seasons); rErr == nil {
+			reconciled++
+		}
+	}
+	return reconciled, nil
 }
 
 // RecomputeSubscriptionStatus enforces Invariant #4:

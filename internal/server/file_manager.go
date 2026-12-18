@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -110,10 +109,13 @@ var rapidTransferTask = struct {
 }{}
 
 type managed115Account struct {
-	ID    string
-	Name  string
-	Role  string
-	Entry gcfg.CookieEntry
+	ID          string
+	Name        string
+	Role        string
+	UID         string
+	CookieCount int
+	Aliases     []string
+	Entry       gcfg.CookieEntry
 }
 
 func getFileManagerRoots(c *gin.Context) {
@@ -128,7 +130,14 @@ func getFileManagerRoots(c *gin.Context) {
 	}
 	accounts := make([]gin.H, 0)
 	for _, account := range managed115Accounts(cfg) {
-		accounts = append(accounts, gin.H{"id": account.ID, "name": account.Name, "role": account.Role})
+		accounts = append(accounts, gin.H{
+			"id":           account.ID,
+			"name":         account.Name,
+			"role":         account.Role,
+			"uid":          account.UID,
+			"cookie_count": account.CookieCount,
+			"aliases":      account.Aliases,
+		})
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"local_roots":    localRoots,
@@ -1119,53 +1128,39 @@ func managed115Driver(name string) (*dualdriver.DualDriver, string, error) {
 }
 
 func findManaged115Account(cfg *gcfg.Config, name string) *managed115Account {
-	if strings.TrimSpace(name) == "" {
-		entry := cfg.FirstActiveCookie()
-		if entry == nil || strings.TrimSpace(entry.Cookie) == "" {
-			return nil
-		}
-		name := strings.TrimSpace(entry.Name)
-		if name == "" {
-			name = "管理员账号 #1"
-		}
-		return &managed115Account{
-			ID:    "cookie:0",
-			Name:  name,
-			Role:  "admin",
-			Entry: *entry,
-		}
+	if cfg == nil {
+		return nil
 	}
-	for _, candidate := range managed115Accounts(cfg) {
-		if candidate.ID == name || candidate.Name == name {
-			cp := candidate
-			return &cp
-		}
+	acc := cfg.FindLogicalAll115Account(name)
+	if acc == nil || strings.TrimSpace(acc.Entry.Cookie) == "" {
+		return nil
 	}
-	return nil
+	return &managed115Account{
+		ID:          acc.ID,
+		Name:        acc.Name,
+		Role:        acc.Role,
+		UID:         acc.UID,
+		CookieCount: acc.CookieCount,
+		Aliases:     acc.Aliases,
+		Entry:       acc.Entry,
+	}
 }
 
 func managed115Accounts(cfg *gcfg.Config) []managed115Account {
-	admins := cfg.ActiveCookies()
-	all := cfg.ActiveAllCookies()
-	accounts := make([]managed115Account, 0, len(all))
-	for i, entry := range all {
-		role := "guest"
-		roleLabel := "访客账号"
-		roleIndex := i - len(admins) + 1
-		if i < len(admins) {
-			role = "admin"
-			roleLabel = "管理员账号"
-			roleIndex = i + 1
-		}
-		name := strings.TrimSpace(entry.Name)
-		if name == "" {
-			name = roleLabel + " #" + strconv.Itoa(roleIndex)
-		}
+	if cfg == nil {
+		return nil
+	}
+	logical := cfg.LogicalAll115Accounts()
+	accounts := make([]managed115Account, 0, len(logical))
+	for _, acc := range logical {
 		accounts = append(accounts, managed115Account{
-			ID:    "cookie:" + strconv.Itoa(i),
-			Name:  name,
-			Role:  role,
-			Entry: entry,
+			ID:          acc.ID,
+			Name:        acc.Name,
+			Role:        acc.Role,
+			UID:         acc.UID,
+			CookieCount: acc.CookieCount,
+			Aliases:     acc.Aliases,
+			Entry:       acc.Entry,
 		})
 	}
 	return accounts
@@ -1179,6 +1174,10 @@ func rapidTransferManagedFiles(c *gin.Context) {
 	}
 	if req.SourceDriverName == "" || req.TargetDriverName == "" || req.SourceDriverName == req.TargetDriverName {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择不同的源账号和目标账号"})
+		return
+	}
+	if cfg, err := gcfg.Load(configPath); err == nil && cfg != nil && cfg.SameLogical115Account(req.SourceDriverName, req.TargetDriverName) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "源账号与目标账号属于同一个 115 账号，无需跨账号秒传"})
 		return
 	}
 	if len(req.SourceIDs) == 0 && len(req.SourceItems) == 0 {

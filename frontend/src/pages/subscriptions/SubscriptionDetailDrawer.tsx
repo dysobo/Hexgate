@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react"
 import {
   Calendar,
   Clock,
-  Link2,
   Pause,
   Play,
   RefreshCw,
@@ -20,25 +19,31 @@ import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Switch } from "@/components/ui/switch"
 import SlidePanel from "@/components/SlidePanel"
 import {
-  DEFAULT_DELIVERY_ORDER,
   DEFAULT_SMART_POLICY,
   DELIVERY_LABELS,
   LANGUAGE_PRESETS,
+  buildSourceIdsPayload,
   formatCountdown,
+  formatDefaultStorageOptionText,
   formatQualitySummary,
+  formatStorageCompactLabel,
+  formatStorageOptionLabel,
   parseWaitHoursInput,
+  resolveDefaultStorageOption,
+  resolveSelectedSourceIds,
+  resolveStorageOption,
   wantedCellClass,
   wantedStatusMeta,
 } from "./constants"
 import {
-  DeliveryOrderEditor,
   SeasonChipsPicker,
+  SourceChipsPicker,
   SubscriptionStatusBadge,
 } from "./SharedControls"
 import { formatScheduleDayLabel, formatShortAirDate, getLocalTodayString } from "./scheduleUtils"
 import type {
-  PinnedShare,
   PrepareSeasonSummary,
+  PrepareSourceOption,
   RuleSetView,
   SmartMemoryView,
   SmartPolicy,
@@ -60,9 +65,10 @@ type Props = {
   attempts: SubscriptionAttempt[]
   rules: RuleSetView[]
   storages: StorageOption[]
+  defaultStorageId?: string
+  availableSources?: PrepareSourceOption[]
   memory: SmartMemoryView | null
   searchingSub: boolean
-  watchingShare: boolean
   grabbingWantedId: number
   reselectingWantedId: number
   restoringDeletionId: number
@@ -71,8 +77,6 @@ type Props = {
   onTogglePause: (sub: SubscriptionDetail) => Promise<void>
   onRequestDelete: (sub: SubscriptionDetail) => void
   onEpisodeFloor: (subId: number, seasonNumber: number, floor: number, dismiss: boolean) => Promise<void>
-  onWatchSharesNow: (subId: number) => Promise<void>
-  onSavePinnedShares: (subId: number, shares: PinnedShare[]) => Promise<void>
   onGrabWanted: (subId: number, wantedId: number) => Promise<void>
   onReselectWanted: (subId: number, wantedId: number) => Promise<void>
   onRestoreDeletion: (deletionId: number) => Promise<void>
@@ -151,9 +155,10 @@ export default function SubscriptionDetailDrawer({
   attempts,
   rules,
   storages,
+  defaultStorageId,
+  availableSources = [],
   memory,
   searchingSub,
-  watchingShare,
   grabbingWantedId,
   reselectingWantedId,
   restoringDeletionId,
@@ -162,8 +167,6 @@ export default function SubscriptionDetailDrawer({
   onTogglePause,
   onRequestDelete,
   onEpisodeFloor,
-  onWatchSharesNow,
-  onSavePinnedShares,
   onGrabWanted,
   onReselectWanted,
   onRestoreDeletion,
@@ -172,8 +175,6 @@ export default function SubscriptionDetailDrawer({
   const [tab, setTab] = useState<DrawerTab>("episodes")
   const [episodeViewMode, setEpisodeViewMode] = useState<"grid" | "schedule">("grid")
   const [selectedWantedId, setSelectedWantedId] = useState<number>(0)
-  const [newShareURL, setNewShareURL] = useState("")
-  const [newShareCode, setNewShareCode] = useState("")
 
   // Inline policy editor state (eliminates nested Edit Dialog)
   const [editMode, setEditMode] = useState<"smart" | "rule">("smart")
@@ -184,7 +185,7 @@ export default function SubscriptionDetailDrawer({
   const [editFollowFuture, setEditFollowFuture] = useState(true)
   const [editUpgrade, setEditUpgrade] = useState(true)
   const [editStorageId, setEditStorageId] = useState("")
-  const [editDeliveryOrder, setEditDeliveryOrder] = useState<string[]>(DEFAULT_DELIVERY_ORDER)
+  const [editSourceIds, setEditSourceIds] = useState<string[]>([])
 
   // Hydrate inline policy & default selected episode when subscription changes
   useEffect(() => {
@@ -205,12 +206,10 @@ export default function SubscriptionDetailDrawer({
     setEditSeasons(Array.isArray(detail.seasons) ? [...detail.seasons].sort((a, b) => a - b) : [])
     setEditFollowFuture(Boolean(detail.follow_future))
     setEditUpgrade(Boolean(detail.upgrade_enabled))
-    setEditStorageId(detail.target_storage_id || "")
-    setEditDeliveryOrder(
-      Array.isArray(detail.delivery_order) && detail.delivery_order.length > 0
-        ? [...detail.delivery_order]
-        : [...DEFAULT_DELIVERY_ORDER]
-    )
+    const rawStorageId = (detail.target_storage_id || "").trim()
+    const matchedStorage = resolveStorageOption(storages, rawStorageId)
+    setEditStorageId(matchedStorage?.id || rawStorageId)
+    setEditSourceIds(resolveSelectedSourceIds(availableSources, detail.source_ids))
 
     // Keep existing selected wanted if still present; otherwise pick first actionable item
     const stillExists = detail.wanted_items.some(w => w.id === selectedWantedId)
@@ -227,7 +226,7 @@ export default function SubscriptionDetailDrawer({
         ) || detail.wanted_items[0]
       setSelectedWantedId(firstActionable ? firstActionable.id : 0)
     }
-  }, [detail, memory, rules, selectedWantedId])
+  }, [detail, memory, rules, selectedWantedId, storages, availableSources])
 
   useEffect(() => {
     if (!open) {
@@ -304,26 +303,23 @@ export default function SubscriptionDetailDrawer({
     return items.sort((a, b) => b.ts - a.ts)
   }, [activities, attempts])
 
-  const handleAddPinnedShare = async () => {
-    if (!detail || !newShareURL.trim()) return
-    const current = detail.pinned_shares || []
-    const next: PinnedShare[] = [
-      ...current,
-      { url: newShareURL.trim(), receive_code: newShareCode.trim(), status: "active" },
-    ]
-    await onSavePinnedShares(detail.id, next)
-    setNewShareURL("")
-    setNewShareCode("")
-  }
+  const defaultStorage = useMemo(
+    () => resolveDefaultStorageOption(storages, defaultStorageId),
+    [storages, defaultStorageId]
+  )
+  const unmatchedEditStorage = Boolean(editStorageId && !resolveStorageOption(storages, editStorageId))
+  const noSourceSelected = availableSources.length > 0 && editSourceIds.length === 0
 
   const handleSaveInlinePolicy = async () => {
-    if (!detail) return
+    if (!detail || noSourceSelected) return
     const langs = editLangInput.split(",").map(s => s.trim()).filter(Boolean)
     const payload: Record<string, unknown> = {
       selection_mode: editMode,
       target_storage_id: editStorageId,
-      delivery_order: editDeliveryOrder,
       upgrade_enabled: editUpgrade,
+    }
+    if (availableSources.length > 0) {
+      payload.source_ids = buildSourceIdsPayload(availableSources, editSourceIds)
     }
     if (editMode === "rule") {
       if (editRuleId > 0) payload.rule_set_id = editRuleId
@@ -358,7 +354,7 @@ export default function SubscriptionDetailDrawer({
       title={detail ? `${detail.title} (${detail.year || "-"})` : "订阅详情"}
       description={
         detail
-          ? `TMDB #${detail.tmdb_id} · ${detail.selection_mode === "smart" ? "智能模式" : detail.rule_set_name || "规则组"} · ${detail.target_storage_id || "默认云盘"}`
+          ? `TMDB #${detail.tmdb_id} · ${detail.selection_mode === "smart" ? "智能模式" : detail.rule_set_name || "规则组"} · ${formatStorageCompactLabel(storages, detail.target_storage_id, defaultStorageId)}`
           : undefined
       }
     >
@@ -393,12 +389,21 @@ export default function SubscriptionDetailDrawer({
             value={tab}
             onChange={setTab}
             options={[
-              { value: "episodes", label: "分集与单集排障" },
+              {
+                value: "episodes",
+                label: (
+                  <>
+                    <span className="sm:hidden">分集排障</span>
+                    <span className="hidden sm:inline">分集与单集排障</span>
+                  </>
+                ),
+              },
               {
                 value: "timeline",
                 label: (
                   <span className="inline-flex items-center gap-1">
-                    投放流水 &amp; 分享
+                    <span className="sm:hidden">流水分享</span>
+                    <span className="hidden sm:inline">投放流水 &amp; 分享</span>
                     {unifiedTimeline.length > 0 && (
                       <span className="rounded-full bg-primary/12 px-1.5 text-[10px] font-semibold text-primary tabular-nums">
                         {unifiedTimeline.length}
@@ -407,7 +412,15 @@ export default function SubscriptionDetailDrawer({
                   </span>
                 ),
               },
-              { value: "policy", label: "策略与获取通道" },
+              {
+                value: "policy",
+                label: (
+                  <>
+                    <span className="sm:hidden">策略配置</span>
+                    <span className="hidden sm:inline">策略与订阅源</span>
+                  </>
+                ),
+              },
             ]}
             className="w-full justify-start overflow-x-auto"
           />
@@ -551,19 +564,24 @@ export default function SubscriptionDetailDrawer({
                                   type="button"
                                   onClick={() => setSelectedWantedId(w.id)}
                                   className={cn(
-                                    "flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-[11.5px] transition-colors cursor-pointer hover:bg-primary/[0.04]",
+                                    "flex w-full flex-col gap-1 px-2.5 py-2 text-left text-[11.5px] transition-colors cursor-pointer hover:bg-primary/[0.04] sm:flex-row sm:items-center sm:justify-between sm:gap-2",
                                     isSelected && "bg-primary/[0.08]"
                                   )}
                                 >
-                                  <div className="flex min-w-0 items-center gap-2">
-                                    <span className="w-10 shrink-0 font-mono font-semibold text-foreground tabular-nums">
-                                      {epLabel}
-                                    </span>
-                                    <span className="truncate text-foreground/90" title={w.episode_name || undefined}>
-                                      {w.episode_name || (detail.kind === "movie" ? detail.title : `第 ${w.episode_number} 集`)}
-                                    </span>
+                                  <div className="flex w-full min-w-0 items-center justify-between gap-2 sm:w-auto sm:flex-1">
+                                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                                      <span className="w-9 shrink-0 font-mono font-semibold text-foreground tabular-nums sm:w-10">
+                                        {epLabel}
+                                      </span>
+                                      <span className="min-w-0 flex-1 truncate text-foreground/90" title={w.episode_name || undefined}>
+                                        {w.episode_name || (detail.kind === "movie" ? detail.title : `第 ${w.episode_number} 集`)}
+                                      </span>
+                                    </div>
+                                    <Badge variant={stMeta.variant} className="shrink-0 text-[10px] sm:hidden">
+                                      {stMeta.label}
+                                    </Badge>
                                   </div>
-                                  <div className="flex shrink-0 items-center gap-2">
+                                  <div className="flex shrink-0 items-center gap-2 pl-11 sm:pl-0">
                                     <span
                                       className={cn(
                                         "text-[11px] tabular-nums",
@@ -572,7 +590,7 @@ export default function SubscriptionDetailDrawer({
                                     >
                                       {w.air_date ? formatScheduleDayLabel(w.air_date, todayStr) : "日期待定"}
                                     </span>
-                                    <Badge variant={stMeta.variant} className="text-[10px]">
+                                    <Badge variant={stMeta.variant} className="hidden text-[10px] sm:inline-flex">
                                       {stMeta.label}
                                     </Badge>
                                   </div>
@@ -711,82 +729,14 @@ export default function SubscriptionDetailDrawer({
             </div>
           )}
 
-          {/* TAB 2: UNIFIED TIMELINE (ATTEMPTS + ACTIVITIES) & L1 PINNED SHARES */}
+          {/* TAB 2: UNIFIED TIMELINE (ATTEMPTS + ACTIVITIES) */}
           {tab === "timeline" && (
             <div className="space-y-4">
-              {/* L1 Pinned Share Incremental Watch */}
-              <div className="space-y-2.5 rounded-xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-card)]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-semibold text-foreground">
-                    <Link2 className="h-3.5 w-3.5 text-primary" />
-                    L1 固定分享增量追更（{detail.pinned_shares?.length || 0}）
-                  </div>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={watchingShare || !(detail.pinned_shares && detail.pinned_shares.length > 0)}
-                    onClick={() => void onWatchSharesNow(detail.id)}
-                  >
-                    {watchingShare ? "追更中..." : "立即追更"}
-                  </Button>
-                </div>
-                {detail.pinned_shares && detail.pinned_shares.length > 0 ? (
-                  <div className="space-y-1.5">
-                    {detail.pinned_shares.map((sh, idx) => (
-                      <div key={`${sh.url}-${idx}`} className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/80 px-2.5 py-1.5">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <Badge variant={sh.status === "expired" || sh.status === "banned" ? "destructive" : "success"} className="text-[10px]">
-                              {sh.status || "active"}
-                            </Badge>
-                            {sh.provider && <Badge variant="outline" className="text-[10px]">{sh.provider}</Badge>}
-                            {sh.last_file_count ? <span className="text-[10px] text-muted-foreground">{sh.last_file_count} 文件</span> : null}
-                          </div>
-                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{sh.url}</p>
-                        </div>
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          className="h-6 w-6 text-rose-500 shrink-0"
-                          onClick={() => {
-                            const next = (detail.pinned_shares || []).filter((_, i) => i !== idx)
-                            void onSavePinnedShares(detail.id, next)
-                          }}
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-muted-foreground">
-                    可绑定一条或多条网盘分享链接，定时仅挑缺集增量秒存，失效时自动换链。
-                  </p>
-                )}
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  <Input
-                    className="h-8 flex-1 min-w-[180px] text-xs"
-                    placeholder="粘贴 115 分享链接（如 https://115cdn.com/s/xxxx?password=yyyy）"
-                    value={newShareURL}
-                    onChange={e => setNewShareURL(e.target.value)}
-                  />
-                  <Input
-                    className="h-8 w-24 text-xs"
-                    placeholder="提取码"
-                    value={newShareCode}
-                    onChange={e => setNewShareCode(e.target.value)}
-                  />
-                  <Button size="xs" className="h-8 px-3" disabled={!newShareURL.trim()} onClick={() => void handleAddPinnedShare()}>
-                    绑定
-                  </Button>
-                </div>
-              </div>
-
               {/* Unified Timeline */}
               <div className="space-y-2.5 rounded-xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-card)]">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <h3 className="font-semibold text-foreground">统一投放与事件流水</h3>
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-[11px] text-muted-foreground tabular-nums">
                     投放尝试 {attempts.length} 条 · 事件 {activities.length} 条
                   </span>
                 </div>
@@ -814,10 +764,10 @@ export default function SubscriptionDetailDrawer({
                             {a.failure_reason && (
                               <p className="text-[11px] text-rose-600 dark:text-rose-400">原因：{a.failure_reason}</p>
                             )}
-                            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-muted-foreground">
+                            <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-muted-foreground">
                               {a.target_storage_id && <span>目标云盘：{a.target_storage_id}</span>}
-                              {a.remote_path && <span className="truncate max-w-[360px]">远端：{a.remote_path}</span>}
-                              {!a.remote_path && a.save_path && <span className="truncate max-w-[360px]">路径：{a.save_path}</span>}
+                              {a.remote_path && <span className="min-w-0 max-w-full break-all">远端：{a.remote_path}</span>}
+                              {!a.remote_path && a.save_path && <span className="min-w-0 max-w-full break-all">路径：{a.save_path}</span>}
                               {a.info_hash && <span className="font-mono">Hash:{a.info_hash.slice(0, 10)}</span>}
                             </div>
                           </div>
@@ -849,7 +799,7 @@ export default function SubscriptionDetailDrawer({
           {tab === "policy" && (
             <div className="space-y-4 rounded-xl border border-border bg-card p-3.5 shadow-[var(--hg-shadow-card)]">
               <div>
-                <h3 className="font-semibold text-foreground">订阅策略与获取通道</h3>
+                <h3 className="font-semibold text-foreground">订阅策略与订阅源</h3>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                   在侧栏内直接修改后点击保存，系统将即时重新对账并刷新等待中工单
                 </p>
@@ -891,10 +841,13 @@ export default function SubscriptionDetailDrawer({
                       value={editStorageId}
                       onChange={e => setEditStorageId(e.target.value)}
                     >
-                      <option value="">默认云盘</option>
+                      <option value="">{formatDefaultStorageOptionText(storages, defaultStorageId)}</option>
+                      {unmatchedEditStorage && (
+                        <option value={editStorageId}>{editStorageId}（已停用或未匹配）</option>
+                      )}
                       {storages.map(st => (
                         <option key={st.id} value={st.id}>
-                          {st.name} ({st.type})
+                          {formatStorageOptionLabel(st, st.id === defaultStorage?.id)}
                         </option>
                       ))}
                     </select>
@@ -910,10 +863,13 @@ export default function SubscriptionDetailDrawer({
                     value={editStorageId}
                     onChange={e => setEditStorageId(e.target.value)}
                   >
-                    <option value="">默认云盘</option>
+                    <option value="">{formatDefaultStorageOptionText(storages, defaultStorageId)}</option>
+                    {unmatchedEditStorage && (
+                      <option value={editStorageId}>{editStorageId}（已停用或未匹配）</option>
+                    )}
                     {storages.map(st => (
                       <option key={st.id} value={st.id}>
-                        {st.name} ({st.type})
+                        {formatStorageOptionLabel(st, st.id === defaultStorage?.id)}
                       </option>
                     ))}
                   </select>
@@ -1035,10 +991,15 @@ export default function SubscriptionDetailDrawer({
                 </label>
               </div>
 
-              <DeliveryOrderEditor order={editDeliveryOrder} onChange={setEditDeliveryOrder} />
+              <SourceChipsPicker
+                sources={availableSources}
+                selected={editSourceIds}
+                onChange={setEditSourceIds}
+                label="订阅源与优先级"
+              />
 
               <div className="flex justify-end border-t border-border pt-3">
-                <Button size="sm" onClick={() => void handleSaveInlinePolicy()} disabled={savingPolicy}>
+                <Button size="sm" onClick={() => void handleSaveInlinePolicy()} disabled={savingPolicy || noSourceSelected}>
                   <Save className="h-3.5 w-3.5" />
                   {savingPolicy ? "保存对账中..." : "保存配置并立即对账"}
                 </Button>

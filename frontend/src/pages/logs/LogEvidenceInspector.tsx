@@ -415,10 +415,10 @@ export function EvidenceInspectorBody({
                       </div>
                     )}
                     {(file.file_id || file.pickcode || file.reason) && (
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-muted-foreground">
-                        {file.file_id && <span>FileID {file.file_id}</span>}
-                        {file.pickcode && <span>PickCode {file.pickcode}</span>}
-                        {file.reason && <span className="text-destructive">原因：{file.reason}</span>}
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 break-all font-mono text-[10px] text-muted-foreground">
+                        {file.file_id && <span className="break-all">FileID {file.file_id}</span>}
+                        {file.pickcode && <span className="break-all">PickCode {file.pickcode}</span>}
+                        {file.reason && <span className="break-all text-destructive">原因：{file.reason}</span>}
                       </div>
                     )}
                   </div>

@@ -102,6 +102,13 @@ export type PrepareSeasonSummary = {
   emby_owned: number
 }
 
+export type PrepareSourceOption = {
+  id: string
+  name: string
+  plugin_type: string
+  capabilities?: string[]
+}
+
 export type PrepareSubscriptionResult = {
   kind: "movie" | "tv"
   tmdb_id: number
@@ -123,6 +130,7 @@ export type PrepareSubscriptionResult = {
   smart_explanation: string
   default_storage_id: string
   default_delivery_order: string[]
+  available_sources?: PrepareSourceOption[]
 }
 
 export type EpisodeHint = {
@@ -356,6 +364,14 @@ export type StorageOption = {
   name: string
   type: string
   enabled: boolean
+  base_url?: string
+  root_path?: string
+  username?: string
+  uid?: string
+  cookie_count?: number
+  account_label?: string
+  is_default?: boolean
+  aliases?: string[]
 }
 
 export type PluginSchemaPreset = {
@@ -755,6 +771,7 @@ export type SourceSearchMetaStorage = {
   type: string
   supports_share_transfer: boolean
   supports_offline_download: boolean
+  aliases?: string[]
 }
 
 export type SourceSearchMetaDownloader = {
@@ -784,6 +801,7 @@ export type ActiveSearchSourceStat = {
   source_name: string
   plugin_type: string
   count: number
+  filtered_count?: number
   latency_ms: number
   error?: string
   warnings?: string[]
@@ -830,6 +848,10 @@ export type ActiveSearchResultItem = {
   download_factor?: number | null
   hit_and_run?: boolean | null
   online_holders?: number
+  requires_unlock?: boolean
+  unlock_cost?: number
+  unlocked?: boolean
+  relevance_score?: number
   parsed: ActiveSearchParsedMeta
   actions: string[]
 }

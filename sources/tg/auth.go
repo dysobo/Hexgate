@@ -290,14 +290,14 @@ func (p *TGSourcePlugin) ExecutePluginAction(ctx context.Context, actionID strin
 		if apiID <= 0 || apiHash == "" || token == "" {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "请先填写 API ID、API Hash 并完成 Telegram 扫码登录")
 		}
-		mgr, err := newMTProtoManager(apiID, apiHash, token, proxyURL, 25*time.Second)
+		mgr, err := newMTProtoManager(apiID, apiHash, token, proxyURL, 30*time.Second)
 		if err != nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "%v", err)
 		}
 		defer mgr.Close()
 		channels, err := mgr.ListJoinedChannels(ctx)
 		if err != nil {
-			return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "拉取已加入频道失败: %v", err)
+			return nil, formatListChannelsError(err)
 		}
 		return &vfsplugin.ActionResponse{
 			OK:      true,
@@ -361,7 +361,7 @@ func (i *tgInstance) ExecuteAction(ctx context.Context, actionID string, params 
 		}
 		channels, err := i.mtproto.ListJoinedChannels(ctx)
 		if err != nil {
-			return nil, vfsplugin.NewError(vfsplugin.ErrCodeInternal, "拉取已加入频道失败: %v", err)
+			return nil, formatListChannelsError(err)
 		}
 		return &vfsplugin.ActionResponse{
 			OK:      true,
@@ -420,7 +420,7 @@ func (i *tgInstance) ExecuteAction(ctx context.Context, actionID string, params 
 			},
 		}, nil
 
-	case "start_backfill":
+	case "start_backfill", "backfill_history":
 		if i.history == nil {
 			return nil, vfsplugin.NewError(vfsplugin.ErrCodeBadRequest, "当前实例未启用本地历史索引库，请先开启「启用本地历史索引库」并保存")
 		}
@@ -483,6 +483,13 @@ func (i *tgInstance) ExecuteAction(ctx context.Context, actionID string, params 
 	default:
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeNotFound, "未知实例动作: %s", actionID)
 	}
+}
+
+func formatListChannelsError(err error) error {
+	if isMTProtoServer5xx(err) {
+		return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "拉取已加入频道失败（Telegram 服务端 500 瞬时故障，已自动重试并降级分页仍未恢复，请稍后重试）: %v", err)
+	}
+	return vfsplugin.NewError(vfsplugin.ErrCodeInternal, "拉取已加入频道失败: %v", err)
 }
 
 func newRandomHex(nBytes int) string {

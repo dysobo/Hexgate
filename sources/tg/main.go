@@ -561,19 +561,22 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 	mergedByID := make(map[string]mergedEntry)
 	seenShare := make(map[string]string) // provider+"\x00"+url -> externalID
 
-	addCandidate := func(it vfsplugin.SourceItem, boost int) {
+	addCandidate := func(it vfsplugin.SourceItem, boost int, relevant bool) bool {
+		if !relevant {
+			return false
+		}
 		if len(allowed) > 0 {
 			if _, ok := allowed[normalizeProvider(it.Provider)]; !ok {
-				return
+				return false
 			}
 		}
 		if it.ExternalID == "" {
-			return
+			return false
 		}
 		shareKey := normalizeProvider(it.Provider) + "\x00" + strings.TrimSpace(it.DownloadURL)
 		if existingID, dupShare := seenShare[shareKey]; dupShare && existingID != it.ExternalID {
 			if prev, ok := mergedByID[existingID]; ok && boost <= prev.score {
-				return
+				return true
 			}
 		}
 		if prev, ok := mergedByID[it.ExternalID]; !ok || boost > prev.score {
@@ -582,6 +585,7 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 				seenShare[shareKey] = it.ExternalID
 			}
 		}
+		return true
 	}
 
 	// 1. Query local historical SQLite index first (millisecond latency, resilient to TG tokenization).
@@ -598,9 +602,11 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 			Limit:              limit * 2,
 		})
 		if hErr == nil {
-			localHits = len(histItems)
 			for _, it := range histItems {
-				addCandidate(it, scoreSearchItem(it, req, variants, 10))
+				score, ok := scoreSearchItem(it, req, variants, 10)
+				if addCandidate(it, score, ok) {
+					localHits++
+				}
 			}
 		}
 	}
@@ -608,7 +614,7 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 	// 2. Online deep channel search (paginated + auto MTProto fallback on 0 web hits) + optional MTProto global search.
 	var warnings []string
 	onlineFailedAll := false
-	onlineItemsCount := 0
+	onlineMatchedCount := 0
 
 	var globalWg sync.WaitGroup
 	var globalHits []globalSearchHit
@@ -622,29 +628,33 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 		}()
 	}
 
-	// Run online per-channel paginated search with primary query; if 0 online hits and a shorter cleaned title exists, retry once.
+	// Run online per-channel paginated search with primary query; if 0 matched hits and a shorter cleaned title exists, retry once.
 	onlineRes, onlineErr := i.collectChannels(ctx, primaryQuery, providers, 0, limit*2, i.searchPages)
 	if onlineErr != nil {
 		onlineFailedAll = true
 		warnings = append(warnings, onlineErr.Error())
 	} else if onlineRes != nil {
 		warnings = append(warnings, onlineRes.Warnings...)
-		onlineItemsCount = len(onlineRes.Items)
 		for _, it := range onlineRes.Items {
-			addCandidate(it, scoreSearchItem(it, req, variants, 20))
+			score, ok := scoreSearchItem(it, req, variants, 20)
+			if addCandidate(it, score, ok) {
+				onlineMatchedCount++
+			}
 		}
 	}
 
-	if onlineItemsCount == 0 && len(variants) > 1 && ctx.Err() == nil {
+	if onlineMatchedCount == 0 && len(variants) > 1 && ctx.Err() == nil {
 		fallbackQuery := variants[len(variants)-1]
 		if fallbackQuery != primaryQuery {
 			fbRes, fbErr := i.collectChannels(ctx, fallbackQuery, providers, 0, limit*2, min(2, i.searchPages))
 			if fbErr == nil && fbRes != nil {
 				onlineFailedAll = false
 				warnings = append(warnings, fbRes.Warnings...)
-				onlineItemsCount += len(fbRes.Items)
 				for _, it := range fbRes.Items {
-					addCandidate(it, scoreSearchItem(it, req, variants, 12))
+					score, ok := scoreSearchItem(it, req, variants, 12)
+					if addCandidate(it, score, ok) {
+						onlineMatchedCount++
+					}
 				}
 			}
 		}
@@ -659,7 +669,8 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 				_, _ = i.history.UpsertItems(ctx, gh.channelKey, gh.channelLabel, gh.items)
 			}
 			for _, it := range gh.items {
-				addCandidate(it, scoreSearchItem(it, req, variants, 16))
+				score, ok := scoreSearchItem(it, req, variants, 16)
+				addCandidate(it, score, ok)
 			}
 		}
 	}
@@ -692,26 +703,97 @@ func (i *tgInstance) SearchSources(ctx context.Context, req vfsplugin.SourceSear
 	}, nil
 }
 
-func scoreSearchItem(it vfsplugin.SourceItem, req vfsplugin.SourceSearchRequest, variants []string, base int) int {
+var tgSubtitleNoiseMarkers = []string{
+	"简介", "剧情", "评分", "主演", "演员", "导演", "编剧", "语言", "地区", "制片国家", "类型", "首播", "上映", "又名", "豆瓣", "imdb", "tmdb",
+}
+
+func extractTGSubtitleHeader(subtitle string) string {
+	s := strings.TrimSpace(subtitle)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	lower := strings.ToLower(s)
+	cut := len(s)
+	for _, marker := range tgSubtitleNoiseMarkers {
+		if pos := strings.Index(lower, marker); pos >= 0 && pos < cut {
+			cut = pos
+		}
+	}
+	s = strings.TrimSpace(s[:cut])
+	if len([]rune(s)) > 80 {
+		return ""
+	}
+	return s
+}
+
+func compactSearchText(raw string) string {
+	return strings.ReplaceAll(normalizeSearchText(raw), " ", "")
+}
+
+func textMatchesTGVariant(text, variant string) bool {
+	nv := normalizeSearchText(variant)
+	if nv == "" {
+		return false
+	}
+	nt := normalizeSearchText(text)
+	if nt == "" {
+		return false
+	}
+	if strings.Contains(nt, nv) {
+		return true
+	}
+	cv := strings.ReplaceAll(nv, " ", "")
+	if len([]rune(cv)) >= 2 {
+		ct := strings.ReplaceAll(nt, " ", "")
+		if strings.Contains(ct, cv) {
+			return true
+		}
+	}
+	return false
+}
+
+func scoreSearchItem(it vfsplugin.SourceItem, req vfsplugin.SourceSearchRequest, variants []string, base int) (int, bool) {
 	score := base
+	hasConstraint := len(variants) > 0 || req.TMDBID > 0 || strings.TrimSpace(req.IMDbID) != "" || strings.TrimSpace(req.DoubanID) != ""
+	if !hasConstraint {
+		return score, true
+	}
+	matched := false
 	if req.TMDBID > 0 && it.TMDBID == req.TMDBID {
 		score += 100
+		matched = true
 	}
 	if req.IMDbID != "" && strings.EqualFold(it.IMDbID, req.IMDbID) {
 		score += 100
+		matched = true
 	}
 	if req.DoubanID != "" && strings.TrimSpace(it.DoubanID) == strings.TrimSpace(req.DoubanID) {
 		score += 100
+		matched = true
 	}
-	normTitle := normalizeSearchText(it.Title + " " + it.Subtitle)
 	for idx, v := range variants {
-		nv := normalizeSearchText(v)
-		if nv != "" && strings.Contains(normTitle, nv) {
-			score += max(10, 40-idx*12)
+		if textMatchesTGVariant(it.Title, v) {
+			score += max(15, 45-idx*12)
+			matched = true
 			break
 		}
 	}
-	return score
+	if !matched {
+		subHeader := extractTGSubtitleHeader(it.Subtitle)
+		if subHeader != "" {
+			for idx, v := range variants {
+				if textMatchesTGVariant(subHeader, v) {
+					score += max(10, 26-idx*8)
+					matched = true
+					break
+				}
+			}
+		}
+	}
+	return score, matched
 }
 
 func (i *tgInstance) fetchTargetsConcurrent(ctx context.Context, targets []channelTarget, query string, perChannelLimit, maxPages int) []channelFetchResult {

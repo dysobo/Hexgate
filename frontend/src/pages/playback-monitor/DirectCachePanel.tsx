@@ -257,7 +257,7 @@ export default function DirectCachePanel() {
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-[13.5px] font-medium text-foreground">
+                      <span className="max-w-full break-all line-clamp-2 sm:truncate text-[13.5px] font-medium text-foreground">
                         {item.file_name || item.source || item.key}
                       </span>
                       <Badge variant={expiringSoon ? "warning" : "success"} className="tabular-nums text-[11px]">
@@ -276,12 +276,12 @@ export default function DirectCachePanel() {
                     </div>
                     <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
                       {item.pick_code ? (
-                        <span>pickcode: {item.pick_code}</span>
+                        <span className="max-w-full truncate">pickcode: {item.pick_code}</span>
                       ) : (
-                        <span className="max-w-md truncate">{item.source}</span>
+                        <span className="max-w-full sm:max-w-md truncate">{item.source}</span>
                       )}
-                      {item.cdn_host && <span>CDN: {item.cdn_host}</span>}
-                      {item.user_agent && <span className="max-w-[200px] truncate">UA: {item.user_agent}</span>}
+                      {item.cdn_host && <span className="max-w-full truncate">CDN: {item.cdn_host}</span>}
+                      {item.user_agent && <span className="max-w-full sm:max-w-[200px] truncate">UA: {item.user_agent}</span>}
                       <span>生成 {formatClock(item.created_at)}</span>
                     </div>
                   </div>

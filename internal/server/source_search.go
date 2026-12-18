@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 
@@ -26,7 +27,7 @@ import (
 const (
 	activeSearchDefaultLimit       = 30
 	activeSearchMaxLimit           = 100
-	activeSearchPerSourceTimeout   = 15 * time.Second
+	activeSearchPerSourceTimeout   = 30 * time.Second
 	activeSearchFanOutConcurrency  = 6
 	payloadTokenTTL                = 30 * time.Minute
 	payloadTokenMaxEntries         = 4096
@@ -152,11 +153,12 @@ type searchMetaSource struct {
 }
 
 type searchMetaStorage struct {
-	ID                      string `json:"id"`
-	Name                    string `json:"name"`
-	Type                    string `json:"type"`
-	SupportsShareTransfer   bool   `json:"supports_share_transfer"`
-	SupportsOfflineDownload bool   `json:"supports_offline_download"`
+	ID                      string   `json:"id"`
+	Name                    string   `json:"name"`
+	Type                    string   `json:"type"`
+	SupportsShareTransfer   bool     `json:"supports_share_transfer"`
+	SupportsOfflineDownload bool     `json:"supports_offline_download"`
+	Aliases                 []string `json:"aliases,omitempty"`
 }
 
 type searchMetaDownloader struct {
@@ -176,26 +178,31 @@ type searchMetaDefaults struct {
 }
 
 type activeSourceSearchRequest struct {
-	Query          string   `json:"query"`
-	SourceIDs      []string `json:"source_ids,omitempty"`
-	IncludeHexPool *bool    `json:"include_hexpool,omitempty"`
-	TMDBID         int      `json:"tmdb_id,omitempty"`
-	IMDbID         string   `json:"imdb_id,omitempty"`
-	Kind           string   `json:"kind,omitempty"`
-	Year           int      `json:"year,omitempty"`
-	Season         int      `json:"season,omitempty"`
-	Episode        int      `json:"episode,omitempty"`
-	LimitPerSource int      `json:"limit_per_source,omitempty"`
+	Query            string   `json:"query"`
+	OriginalTitle    string   `json:"original_title,omitempty"`
+	Aliases          []string `json:"aliases,omitempty"`
+	SourceIDs        []string `json:"source_ids,omitempty"`
+	IncludeHexPool   *bool    `json:"include_hexpool,omitempty"`
+	IncludeUnmatched bool     `json:"include_unmatched,omitempty"`
+	TMDBID           int      `json:"tmdb_id,omitempty"`
+	IMDbID           string   `json:"imdb_id,omitempty"`
+	DoubanID         string   `json:"douban_id,omitempty"`
+	Kind             string   `json:"kind,omitempty"`
+	Year             int      `json:"year,omitempty"`
+	Season           int      `json:"season,omitempty"`
+	Episode          int      `json:"episode,omitempty"`
+	LimitPerSource   int      `json:"limit_per_source,omitempty"`
 }
 
 type activeSearchSourceStat struct {
-	SourceID   string   `json:"source_id"`
-	SourceName string   `json:"source_name"`
-	PluginType string   `json:"plugin_type"`
-	Count      int      `json:"count"`
-	LatencyMs  int64    `json:"latency_ms"`
-	Error      string   `json:"error,omitempty"`
-	Warnings   []string `json:"warnings,omitempty"`
+	SourceID      string   `json:"source_id"`
+	SourceName    string   `json:"source_name"`
+	PluginType    string   `json:"plugin_type"`
+	Count         int      `json:"count"`
+	FilteredCount int      `json:"filtered_count,omitempty"`
+	LatencyMs     int64    `json:"latency_ms"`
+	Error         string   `json:"error,omitempty"`
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 type activeSearchParsedMeta struct {
@@ -239,14 +246,21 @@ type activeSearchResultItem struct {
 	DownloadFactor   *float64               `json:"download_factor,omitempty"`
 	HitAndRun        *bool                  `json:"hit_and_run,omitempty"`
 	OnlineHolders    int                    `json:"online_holders,omitempty"`
+	RequiresUnlock   bool                   `json:"requires_unlock,omitempty"`
+	UnlockCost       int                    `json:"unlock_cost,omitempty"`
+	Unlocked         bool                   `json:"unlocked,omitempty"`
+	RelevanceScore   int                    `json:"relevance_score,omitempty"`
 	Parsed           activeSearchParsedMeta `json:"parsed"`
 	Actions          []string               `json:"actions"` // e.g. ["share_transfer","share_preview"] | ["downloader_submit"] | ["cloud_offline","downloader_submit"] | ["hexpool_receive"] | ["copy_link"]
 }
 
 type sharePreviewRequest struct {
-	StorageID   string `json:"storage_id"`
-	ShareURL    string `json:"share_url"`
-	ReceiveCode string `json:"receive_code,omitempty"`
+	StorageID        string `json:"storage_id"`
+	ShareURL         string `json:"share_url"`
+	ReceiveCode      string `json:"receive_code,omitempty"`
+	SourceInstanceID string `json:"source_instance_id,omitempty"`
+	ExternalID       string `json:"external_id,omitempty"`
+	PayloadToken     string `json:"payload_token,omitempty"`
 }
 
 type sourceDispatchMediaHint struct {
@@ -279,6 +293,7 @@ type sourceDispatchRequest struct {
 	StorageID    string                    `json:"storage_id,omitempty"`
 	SavePath     string                    `json:"save_path,omitempty"`
 	FileIDs      []string                  `json:"file_ids,omitempty"`
+	FileNames    []string                  `json:"file_names,omitempty"`
 	DownloaderID string                    `json:"downloader_id,omitempty"`
 	Paused       bool                      `json:"paused,omitempty"`
 	MediaHint    *sourceDispatchMediaHint  `json:"media_hint,omitempty"`
@@ -504,14 +519,15 @@ func searchSourcesActiveHandler(c *gin.Context) {
 				resItems, callErr = deps.delivery.SearchHexPool(callCtx, req.TMDBID, req.Kind, req.Query)
 			} else {
 				resp, sErr := deps.sources.SearchSource(callCtx, task.sourceID, vfsplugin.SourceSearchRequest{
-					Query:   req.Query,
-					TMDBID:  req.TMDBID,
-					IMDbID:  strings.TrimSpace(req.IMDbID),
-					Kind:    req.Kind,
-					Year:    req.Year,
-					Season:  req.Season,
-					Episode: req.Episode,
-					Limit:   limit,
+					Query:    req.Query,
+					TMDBID:   req.TMDBID,
+					IMDbID:   strings.TrimSpace(req.IMDbID),
+					DoubanID: strings.TrimSpace(req.DoubanID),
+					Kind:     req.Kind,
+					Year:     req.Year,
+					Season:   req.Season,
+					Episode:  req.Episode,
+					Limit:    limit,
 				})
 				callErr = sErr
 				if resp != nil {
@@ -533,25 +549,48 @@ func searchSourcesActiveHandler(c *gin.Context) {
 	stats := make([]activeSearchSourceStat, 0, len(outcomes))
 	merged := make([]activeSearchResultItem, 0)
 	byFP := make(map[string]int)
-	rawTotal := 0
+	rawKept := 0
+	filteredTotal := 0
 
 	for _, out := range outcomes {
 		st := activeSearchSourceStat{
 			SourceID:   out.task.sourceID,
 			SourceName: out.task.sourceName,
 			PluginType: out.task.pluginType,
-			Count:      len(out.items),
 			LatencyMs:  out.latencyMs,
 			Warnings:   out.warnings,
 		}
 		if out.err != nil {
 			st.Error = out.err.Error()
+			if store != nil {
+				hexlog.New("warn", "subscription", "source_search.source_error").
+					Narrative("主动搜源「%s」在资源源 %s 查询失败：%v", firstNonEmpty(req.Query, fmt.Sprintf("TMDB #%d", req.TMDBID)), out.task.sourceName, out.err).
+					Group("搜源",
+						hexlog.F("资源源", out.task.sourceName),
+						hexlog.Mono("源类型", out.task.pluginType),
+						hexlog.Mono("关键词", req.Query),
+						hexlog.F("TMDB", fmt.Sprintf("%d", req.TMDBID)),
+						hexlog.F("耗时", fmt.Sprintf("%dms", out.latencyMs)),
+					).
+					Emit(store)
+			}
 		}
-		stats = append(stats, st)
 
 		for _, raw := range out.items {
-			rawTotal++
-			item := buildActiveSearchResultItem(out.task.sourceID, out.task.sourceName, out.task.pluginType, raw)
+			item, cand, parsed := buildActiveSearchResultItem(out.task.sourceID, out.task.sourceName, out.task.pluginType, raw)
+			relevant, relScore := evaluateActiveSearchRelevance(req, out.task.pluginType, raw, item, cand, parsed)
+			if !relevant {
+				st.FilteredCount++
+				filteredTotal++
+				if !req.IncludeUnmatched {
+					continue
+				}
+				relScore = 10
+			}
+			item.RelevanceScore = relScore
+			st.Count++
+			rawKept++
+
 			if existingIdx, dup := byFP[item.Fingerprint]; dup {
 				mergeDuplicateSearchResult(&merged[existingIdx], item)
 				continue
@@ -559,15 +598,17 @@ func searchSourcesActiveHandler(c *gin.Context) {
 			byFP[item.Fingerprint] = len(merged)
 			merged = append(merged, item)
 		}
+		stats = append(stats, st)
 	}
 
 	sortActiveSearchResults(merged)
 
 	c.JSON(http.StatusOK, gin.H{
-		"items":        merged,
-		"source_stats": stats,
-		"total":        len(merged),
-		"deduplicated": rawTotal - len(merged),
+		"items":          merged,
+		"source_stats":   stats,
+		"total":          len(merged),
+		"deduplicated":   rawKept - len(merged),
+		"filtered_count": filteredTotal,
 	})
 }
 
@@ -583,6 +624,24 @@ func previewShareFilesHandler(c *gin.Context) {
 		return
 	}
 	req.ShareURL = strings.TrimSpace(req.ShareURL)
+	receiveCode := strings.TrimSpace(req.ReceiveCode)
+	var unlockedCost int
+	var alreadyUnlocked bool
+	if req.ShareURL == "" {
+		resolvedURL, resolvedCode, cost, already, uErr := resolveLazySourceLink(
+			c.Request.Context(), deps, req.SourceInstanceID, req.ExternalID, req.PayloadToken, true,
+		)
+		if uErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": uErr.Error()})
+			return
+		}
+		req.ShareURL = resolvedURL
+		if receiveCode == "" {
+			receiveCode = resolvedCode
+		}
+		unlockedCost = cost
+		alreadyUnlocked = already
+	}
 	if req.ShareURL == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "分享链接不能为空"})
 		return
@@ -595,7 +654,7 @@ func previewShareFilesHandler(c *gin.Context) {
 	callCtx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
 	defer cancel()
 
-	files, shareTitle, err := deps.delivery.ListShareFiles(callCtx, storageID, req.ShareURL, strings.TrimSpace(req.ReceiveCode))
+	files, shareTitle, err := deps.delivery.ListShareFiles(callCtx, storageID, req.ShareURL, receiveCode)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, subscription.ErrShareExpired) || errors.Is(err, subscription.ErrShareBanned) {
@@ -608,9 +667,13 @@ func previewShareFilesHandler(c *gin.Context) {
 		files = []subscription.ShareFileEntry{}
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"share_title": shareTitle,
-		"storage_id":  storageID,
-		"files":       files,
+		"share_title":      shareTitle,
+		"storage_id":       storageID,
+		"files":            files,
+		"share_url":        req.ShareURL,
+		"receive_code":     receiveCode,
+		"cost_points":      unlockedCost,
+		"already_unlocked": alreadyUnlocked,
 	})
 }
 
@@ -654,12 +717,32 @@ func buildPipelineHintFromDispatch(hint *sourceDispatchMediaHint) subscription.M
 	out.CanonicalTitle = strings.TrimSpace(hint.CanonicalTitle)
 	out.OriginalTitle = strings.TrimSpace(hint.OriginalTitle)
 	out.Year = hint.Year
-	out.SeasonNumber = hint.SeasonNumber
+	if out.MediaType == "tv" && hint.SeasonNumber != nil && *hint.SeasonNumber > 0 {
+		out.SeasonNumber = hint.SeasonNumber
+	}
 	return out
 }
 
 func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDispatchRequest) {
 	shareURL := strings.TrimSpace(req.Item.DownloadURL)
+	receiveCode := strings.TrimSpace(req.Item.ReceiveCode)
+	var unlockedCost int
+	var alreadyUnlocked bool
+	if shareURL == "" && (strings.TrimSpace(req.Item.PayloadToken) != "" || (strings.TrimSpace(req.Item.SourceInstanceID) != "" && strings.TrimSpace(req.Item.ExternalID) != "")) {
+		resolvedURL, resolvedCode, cost, already, uErr := resolveLazySourceLink(
+			c.Request.Context(), deps, req.Item.SourceInstanceID, req.Item.ExternalID, req.Item.PayloadToken, true,
+		)
+		if uErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": uErr.Error()})
+			return
+		}
+		shareURL = resolvedURL
+		if receiveCode == "" {
+			receiveCode = resolvedCode
+		}
+		unlockedCost = cost
+		alreadyUnlocked = already
+	}
 	if shareURL == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "分享链接不能为空"})
 		return
@@ -683,10 +766,11 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 	outcome, err := deps.delivery.TransferShare(callCtx, subscription.ShareTransferRequest{
 		StorageID:    storageID,
 		ShareURL:     shareURL,
-		ReceiveCode:  strings.TrimSpace(req.Item.ReceiveCode),
+		ReceiveCode:  receiveCode,
 		Provider:     firstNonEmpty(req.Item.Provider, string(vfsplugin.Kind115)),
 		SavePath:     savePath,
 		FileIDs:      req.FileIDs,
+		FileNames:    req.FileNames,
 		PipelineHint: buildPipelineHintFromDispatch(req.MediaHint),
 	})
 	if err != nil {
@@ -714,6 +798,9 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 	if outcome.AlreadyReceived {
 		msg = fmt.Sprintf("目标目录 %s 已存在该分享文件", outcome.SavePath)
 	}
+	if unlockedCost > 0 {
+		msg = fmt.Sprintf("已消耗 %d 积分解锁，%s", unlockedCost, msg)
+	}
 	if outcome.PipelineJobID > 0 {
 		msg += "，已进入自动整理队列"
 	}
@@ -725,6 +812,10 @@ func dispatchShareTransfer(c *gin.Context, deps *sourceSearchDeps, req sourceDis
 		"received_file_ids": outcome.ReceivedFileIDs,
 		"already_received":  outcome.AlreadyReceived,
 		"pipeline_job_id":   outcome.PipelineJobID,
+		"unlocked_url":      shareURL,
+		"receive_code":      receiveCode,
+		"cost_points":       unlockedCost,
+		"already_unlocked":  alreadyUnlocked,
 	})
 }
 
@@ -732,6 +823,20 @@ func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDisp
 	rawURL := strings.TrimSpace(req.Item.DownloadURL)
 	if rawURL == "" {
 		rawURL = strings.TrimSpace(req.Item.ED2K)
+	}
+	var unlockedCost int
+	var alreadyUnlocked bool
+	if rawURL == "" && (strings.TrimSpace(req.Item.PayloadToken) != "" || (strings.TrimSpace(req.Item.SourceInstanceID) != "" && strings.TrimSpace(req.Item.ExternalID) != "")) {
+		resolvedURL, _, cost, already, uErr := resolveLazySourceLink(
+			c.Request.Context(), deps, req.Item.SourceInstanceID, req.Item.ExternalID, req.Item.PayloadToken, true,
+		)
+		if uErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": uErr.Error()})
+			return
+		}
+		rawURL = resolvedURL
+		unlockedCost = cost
+		alreadyUnlocked = already
 	}
 	if rawURL == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少磁力或 ED2K 链接"})
@@ -750,16 +855,24 @@ func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDisp
 	callCtx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 
+	pipeHint := buildPipelineHintFromDispatch(req.MediaHint)
 	taskID, err := deps.delivery.SubmitCloudOffline(callCtx, subscription.CloudOfflineRequest{
 		StorageID:    storageID,
 		URL:          rawURL,
 		SavePath:     savePath,
-		PipelineHint: buildPipelineHintFromDispatch(req.MediaHint),
+		PipelineHint: pipeHint,
 	})
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
+	manualOfflineTracker.Track(manualCloudOfflineEntry{
+		StorageID:    storageID,
+		TaskID:       taskID,
+		RawURL:       rawURL,
+		SavePath:     savePath,
+		PipelineHint: pipeHint,
+	})
 
 	if store != nil {
 		hexlog.New("info", "subscription", "source_search.cloud_offline").
@@ -772,12 +885,19 @@ func dispatchCloudOffline(c *gin.Context, deps *sourceSearchDeps, req sourceDisp
 			Emit(store)
 	}
 
+	msg := fmt.Sprintf("已提交至 %s 云端离线下载", storageID)
+	if unlockedCost > 0 {
+		msg = fmt.Sprintf("已消耗 %d 积分解锁，%s", unlockedCost, msg)
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"ok":        true,
-		"action":    "cloud_offline",
-		"message":   fmt.Sprintf("已提交至 %s 云端离线下载", storageID),
-		"task_id":   taskID,
-		"save_path": savePath,
+		"ok":               true,
+		"action":           "cloud_offline",
+		"message":          msg,
+		"task_id":          taskID,
+		"save_path":        savePath,
+		"unlocked_url":     rawURL,
+		"cost_points":      unlockedCost,
+		"already_unlocked": alreadyUnlocked,
 	})
 }
 
@@ -848,11 +968,12 @@ func dispatchDownloaderSubmit(c *gin.Context, deps *sourceSearchDeps, req source
 			return
 		}
 		payload, err := deps.sources.FetchSourcePayload(callCtx, sourceInstID, vfsplugin.SourcePayloadRequest{
-			ExternalID:  externalID,
-			DownloadURL: downloadURL,
+			ExternalID:      externalID,
+			DownloadURL:     downloadURL,
+			AllowPaidUnlock: true,
 		})
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "拉取种子失败: " + err.Error()})
+			c.JSON(http.StatusBadGateway, gin.H{"error": "拉取种子/解锁链接失败: " + err.Error()})
 			return
 		}
 		if payload == nil {
@@ -862,9 +983,21 @@ func dispatchDownloaderSubmit(c *gin.Context, deps *sourceSearchDeps, req source
 		switch strings.ToLower(strings.TrimSpace(payload.Kind)) {
 		case "magnet":
 			submitReq.Kind = "magnet"
-			submitReq.Magnet = strings.TrimSpace(payload.Magnet)
+			submitReq.Magnet = firstNonEmpty(payload.Magnet, payload.URL)
 			if submitReq.InfoHash == "" {
 				submitReq.InfoHash = strings.TrimSpace(payload.InfoHash)
+			}
+		case "link":
+			u := strings.TrimSpace(payload.URL)
+			if strings.HasPrefix(strings.ToLower(u), "magnet:?") {
+				submitReq.Kind = "magnet"
+				submitReq.Magnet = u
+				if submitReq.InfoHash == "" {
+					submitReq.InfoHash = vfsplugin.ExtractMagnetInfoHash(u)
+				}
+			} else {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "该资源解锁后不是磁力/种子链接，请使用 115 转存或离线"})
+				return
 			}
 		case "torrent":
 			submitReq.Kind = "torrent"
@@ -876,9 +1009,9 @@ func dispatchDownloaderSubmit(c *gin.Context, deps *sourceSearchDeps, req source
 			if strings.TrimSpace(payload.PayloadB64) != "" {
 				submitReq.Kind = "torrent"
 				submitReq.PayloadB64 = strings.TrimSpace(payload.PayloadB64)
-			} else if strings.TrimSpace(payload.Magnet) != "" {
+			} else if mag := firstNonEmpty(payload.Magnet, payload.URL); strings.HasPrefix(strings.ToLower(mag), "magnet:?") {
 				submitReq.Kind = "magnet"
-				submitReq.Magnet = strings.TrimSpace(payload.Magnet)
+				submitReq.Magnet = mag
 			} else {
 				c.JSON(http.StatusBadGateway, gin.H{"error": "无法识别源插件返回的种子载荷类型: " + payload.Kind})
 				return
@@ -890,6 +1023,9 @@ func dispatchDownloaderSubmit(c *gin.Context, deps *sourceSearchDeps, req source
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "推送下载器失败: " + err.Error()})
 		return
+	}
+	if req.MediaHint != nil {
+		downloadCompleteOrganizer.RegisterHint(dlID, firstNonEmpty(resp.InfoHash, submitReq.InfoHash), buildPipelineHintFromDispatch(req.MediaHint))
 	}
 
 	dlName := dlID
@@ -964,6 +1100,58 @@ func dispatchHexPoolReceive(c *gin.Context, deps *sourceSearchDeps, req sourceDi
 
 // ---- Helpers ----
 
+// resolveLazySourceLink unlocks a protected/lazy-unlock source item (e.g. Dian115 share/offline)
+// via FetchSourcePayload when the user initiates share_preview, share_transfer, or cloud_offline.
+func resolveLazySourceLink(
+	ctx context.Context,
+	deps *sourceSearchDeps,
+	sourceInstID, externalID, payloadToken string,
+	allowPaidUnlock bool,
+) (resolvedURL string, receiveCode string, costPoints int, alreadyUnlocked bool, err error) {
+	sourceInstID = strings.TrimSpace(sourceInstID)
+	externalID = strings.TrimSpace(externalID)
+	downloadURL := ""
+
+	if tok := strings.TrimSpace(payloadToken); tok != "" {
+		ref, ok := resolveSourcePayloadToken(tok)
+		if !ok {
+			return "", "", 0, false, fmt.Errorf("资源解锁令牌已过期，请重新点击搜索后再试")
+		}
+		if ref.SourceInstanceID != "" {
+			sourceInstID = ref.SourceInstanceID
+		}
+		if ref.ExternalID != "" {
+			externalID = ref.ExternalID
+		}
+		if ref.DownloadURL != "" {
+			downloadURL = ref.DownloadURL
+		}
+	}
+	if deps == nil || deps.sources == nil || sourceInstID == "" || externalID == "" {
+		return "", "", 0, false, fmt.Errorf("缺少源插件实例或资源标识，无法按需解锁")
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	payload, fErr := deps.sources.FetchSourcePayload(callCtx, sourceInstID, vfsplugin.SourcePayloadRequest{
+		ExternalID:      externalID,
+		DownloadURL:     downloadURL,
+		AllowPaidUnlock: allowPaidUnlock,
+	})
+	if fErr != nil {
+		return "", "", 0, false, fmt.Errorf("解锁资源链接失败: %w", fErr)
+	}
+	if payload == nil {
+		return "", "", 0, false, fmt.Errorf("源插件返回了空的解锁结果")
+	}
+	resolvedURL = firstNonEmpty(payload.URL, payload.Magnet)
+	if resolvedURL == "" {
+		return "", "", 0, false, fmt.Errorf("源插件解锁成功但未返回有效链接")
+	}
+	return resolvedURL, strings.TrimSpace(payload.ReceiveCode), payload.CostPoints, payload.AlreadyUnlocked, nil
+}
+
 func hasCapability(caps []vfsplugin.Capability, target vfsplugin.Capability) bool {
 	for _, cap := range caps {
 		if cap == target {
@@ -985,7 +1173,7 @@ func collectSearchMetaStorages(cfg *gcfg.Config, delivery sourceSearchDelivery) 
 	}
 	out := make([]searchMetaStorage, 0)
 	seen := make(map[string]struct{})
-	add := func(id, name, typ string) {
+	add := func(id, name, typ string, aliases []string) {
 		id = strings.TrimSpace(id)
 		name = firstNonEmpty(strings.TrimSpace(name), id)
 		if id == "" {
@@ -1005,23 +1193,17 @@ func collectSearchMetaStorages(cfg *gcfg.Config, delivery sourceSearchDelivery) 
 			Type:                    typ,
 			SupportsShareTransfer:   supportsShare,
 			SupportsOfflineDownload: supportsOffline,
+			Aliases:                 aliases,
 		})
 	}
 	for _, inst := range cfg.Plugins.Instances {
 		if !inst.Enabled || inst.NormalizedCategory() != "storage" {
 			continue
 		}
-		add(firstNonEmpty(inst.ID, inst.Name), inst.Name, inst.Type)
+		add(firstNonEmpty(inst.ID, inst.Name), inst.Name, inst.Type, nil)
 	}
-	for idx, mc := range cfg.Cookies.MainCookies {
-		if !mc.Enabled || strings.TrimSpace(mc.Cookie) == "" || strings.Contains(mc.Cookie, "请填写") {
-			continue
-		}
-		name := strings.TrimSpace(mc.Name)
-		if name == "" {
-			name = fmt.Sprintf("cookie#%d", idx+1)
-		}
-		add(name, name, string(vfsplugin.Kind115))
+	for _, acc := range cfg.LogicalMain115Accounts() {
+		add(acc.Name, acc.Name, string(vfsplugin.Kind115), acc.Aliases)
 	}
 	return out
 }
@@ -1133,10 +1315,16 @@ func computeActiveSearchFingerprint(sourceKind, provider string, raw vfsplugin.S
 		if norm := normalizeURLForDedup(raw.DownloadURL); norm != "" {
 			return "share:" + strings.ToLower(provider) + ":" + norm
 		}
+		if ext := strings.TrimSpace(raw.ExternalID); ext != "" {
+			return "unlock:" + strings.ToLower(provider) + ":" + ext
+		}
 	case "ed2k":
 		if u := strings.ToLower(strings.TrimSpace(firstNonEmpty(raw.ED2K, raw.DownloadURL))); u != "" {
 			sum := sha256.Sum256([]byte(u))
 			return "ed2k:" + hex.EncodeToString(sum[:12])
+		}
+		if ext := strings.TrimSpace(raw.ExternalID); ext != "" {
+			return "unlock:ed2k:" + ext
 		}
 	case "magnet", "torrent":
 		ih := strings.ToLower(strings.TrimSpace(raw.InfoHash))
@@ -1173,7 +1361,7 @@ func normalizeURLForDedup(raw string) string {
 	return strings.ToLower(strings.TrimRight(u.Host+u.Path, "/"))
 }
 
-func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vfsplugin.SourceItem) activeSearchResultItem {
+func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vfsplugin.SourceItem) (activeSearchResultItem, matcher.CandidateInput, matcher.ParsedCandidate) {
 	kind := normalizeActiveSourceKind(raw)
 	provider := strings.TrimSpace(raw.Provider)
 	if provider == "" {
@@ -1184,7 +1372,7 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 	}
 
 	fp := computeActiveSearchFingerprint(kind, provider, raw)
-	parsed := matcher.ParseCandidate(matcher.CandidateInput{
+	cand := matcher.CandidateInput{
 		Fingerprint:    fp,
 		SourceKind:     kind,
 		Provider:       provider,
@@ -1201,11 +1389,18 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		DownloadFactor: raw.DownloadFactor,
 		HitAndRun:      raw.HitAndRun,
 		FilesHint:      raw.FilesHint,
-	})
+	}
+	parsed := matcher.ParseCandidate(cand)
 
 	actions := make([]string, 0, 3)
 	dlURLForClient := strings.TrimSpace(raw.DownloadURL)
 	payloadToken := ""
+
+	requiresUnlock := raw.RequiresUnlock && dlURLForClient == ""
+	unlockCost := raw.UnlockCost
+	if !requiresUnlock || raw.Unlocked {
+		unlockCost = 0
+	}
 
 	switch kind {
 	case "hexpool":
@@ -1216,17 +1411,23 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		if is115ShareItem(kind, provider, raw.DownloadURL) {
 			actions = append(actions, "share_transfer", "share_preview")
 		}
-		if dlURLForClient != "" {
+		if requiresUnlock {
+			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, "")
+		} else if dlURLForClient != "" {
 			actions = append(actions, "copy_link")
 		}
 	case "ed2k":
 		actions = append(actions, "cloud_offline")
-		if dlURLForClient != "" || raw.ED2K != "" {
+		if requiresUnlock {
+			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, "")
+		} else if dlURLForClient != "" || raw.ED2K != "" {
 			actions = append(actions, "copy_link")
 		}
 	case "magnet":
 		actions = append(actions, "downloader_submit", "cloud_offline")
-		if dlURLForClient != "" {
+		if requiresUnlock {
+			payloadToken = mintSourcePayloadToken(sourceID, raw.ExternalID, "")
+		} else if dlURLForClient != "" {
 			actions = append(actions, "copy_link")
 		}
 	case "torrent":
@@ -1267,6 +1468,9 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 		DownloadFactor:   raw.DownloadFactor,
 		HitAndRun:        raw.HitAndRun,
 		OnlineHolders:    raw.OnlineHolders,
+		RequiresUnlock:   requiresUnlock,
+		UnlockCost:       unlockCost,
+		Unlocked:         raw.Unlocked,
 		Parsed: activeSearchParsedMeta{
 			Resolution:        parsed.Resolution,
 			SourceTier:        parsed.SourceTier,
@@ -1281,7 +1485,251 @@ func buildActiveSearchResultItem(sourceID, sourceName, pluginType string, raw vf
 			Year:              parsed.Year,
 		},
 		Actions: actions,
+	}, cand, parsed
+}
+
+var activeSearchSubtitleNoiseMarkers = []string{
+	"简介", "剧情", "评分", "主演", "演员", "导演", "编剧", "语言", "地区", "制片国家", "类型", "首播", "上映", "又名", "豆瓣", "imdb", "tmdb",
+}
+
+func containsCJKRunes(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			return true
+		}
 	}
+	return false
+}
+
+func containsLatinRunes(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSpacedWords(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastSpace := true
+	for _, r := range raw {
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r = r - 0xFEE0
+		} else if r == 0x3000 {
+			r = ' '
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(unicode.ToLower(r))
+			lastSpace = false
+		} else if !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// extractSubtitleHeader trims long synopsis/metadata sections from Telegram-style subtitles
+// so keyword matching only considers actual title/alias headers.
+func extractSubtitleHeader(subtitle, pluginType string) string {
+	s := strings.TrimSpace(subtitle)
+	if s == "" {
+		return ""
+	}
+	if strings.EqualFold(pluginType, "pt") {
+		return s
+	}
+	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	lower := strings.ToLower(s)
+	cut := len(s)
+	for _, marker := range activeSearchSubtitleNoiseMarkers {
+		if pos := strings.Index(lower, marker); pos >= 0 && pos < cut {
+			cut = pos
+		}
+	}
+	s = strings.TrimSpace(s[:cut])
+	if len([]rune(s)) > 80 {
+		return ""
+	}
+	return s
+}
+
+func collectActiveSearchAliases(req activeSourceSearchRequest) []string {
+	seen := make(map[string]struct{}, 4)
+	var out []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		norm := matcher.NormalizeTitle(raw)
+		if norm == "" {
+			return
+		}
+		if _, ok := seen[norm]; ok {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, raw)
+	}
+	add(req.Query)
+	add(req.OriginalTitle)
+	for _, al := range req.Aliases {
+		add(al)
+	}
+	return out
+}
+
+func textMatchesAlias(text, alias string) bool {
+	aliasNorm := matcher.NormalizeTitle(alias)
+	if len([]rune(aliasNorm)) < 2 {
+		return false
+	}
+	if containsCJKRunes(aliasNorm) {
+		textNorm := matcher.NormalizeTitle(text)
+		return textNorm != "" && strings.Contains(textNorm, aliasNorm)
+	}
+	// For Latin/ASCII queries, prefer word-boundary matching to avoid "up" matching "super".
+	textWords := normalizeSpacedWords(text)
+	aliasWords := normalizeSpacedWords(alias)
+	if aliasWords != "" && textWords != "" {
+		if strings.Contains(" "+textWords+" ", " "+aliasWords+" ") {
+			return true
+		}
+	}
+	if len([]rune(aliasNorm)) >= 4 {
+		textNorm := matcher.NormalizeTitle(text)
+		if textNorm != "" && strings.Contains(textNorm, aliasNorm) {
+			return true
+		}
+	}
+	return false
+}
+
+// evaluateActiveSearchRelevance evaluates whether a candidate returned by a source plugin
+// actually matches the user's active search request, preventing noisy full-text matches
+// (such as Telegram CJK tokenization hits inside synopses) from polluting search results.
+func evaluateActiveSearchRelevance(
+	req activeSourceSearchRequest,
+	pluginType string,
+	raw vfsplugin.SourceItem,
+	item activeSearchResultItem,
+	cand matcher.CandidateInput,
+	parsed matcher.ParsedCandidate,
+) (bool, int) {
+	if item.SourceKind == "hexpool" {
+		return true, 100
+	}
+
+	cat := strings.ToLower(strings.TrimSpace(raw.Category))
+	if req.Kind == "movie" && cat == "tv" {
+		return false, 0
+	}
+	if req.Kind == "tv" && cat == "movie" {
+		return false, 0
+	}
+
+	// Exact external ID match wins; explicit conflict rejects.
+	if req.TMDBID > 0 && raw.TMDBID > 0 {
+		if req.TMDBID == raw.TMDBID {
+			if req.Kind == "movie" && cat != "movie" && (parsed.Season > 0 || len(parsed.Episodes) > 0 || parsed.IsSeasonPack) {
+				return false, 0
+			}
+			return true, 100
+		}
+		return false, 0
+	}
+	if req.IMDbID != "" && strings.TrimSpace(raw.IMDbID) != "" {
+		if strings.EqualFold(strings.TrimSpace(req.IMDbID), strings.TrimSpace(raw.IMDbID)) {
+			return true, 98
+		}
+		return false, 0
+	}
+	if req.DoubanID != "" && strings.TrimSpace(raw.DoubanID) != "" {
+		if strings.TrimSpace(req.DoubanID) == strings.TrimSpace(raw.DoubanID) {
+			return true, 96
+		}
+		return false, 0
+	}
+
+	aliases := collectActiveSearchAliases(req)
+	if len(aliases) == 0 {
+		return true, 70
+	}
+
+	// Level 1: strict identity matcher (handles trad/simp folding, title segmentation, year/season rules).
+	media := matcher.MediaIdentity{
+		Kind:          req.Kind,
+		TMDBID:        req.TMDBID,
+		IMDbID:        strings.TrimSpace(req.IMDbID),
+		DoubanID:      strings.TrimSpace(req.DoubanID),
+		Title:         req.Query,
+		OriginalTitle: strings.TrimSpace(req.OriginalTitle),
+		Aliases:       req.Aliases,
+		Year:          req.Year,
+	}
+	if m := matcher.MatchIdentity(media, cand, parsed); m.Matched {
+		score := int(m.Confidence*100 + 0.5)
+		if score < 72 {
+			score = 72
+		}
+		if score > 99 {
+			score = 99
+		}
+		return true, score
+	}
+
+	// Reject obvious year mismatches for unverified candidates.
+	if req.Year > 0 && parsed.Year > 0 {
+		if req.Kind == "movie" {
+			diff := parsed.Year - req.Year
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 2 {
+				return false, 0
+			}
+		} else if req.Kind == "tv" {
+			if parsed.Year < req.Year-1 {
+				return false, 0
+			}
+		}
+	}
+
+	// Level 2: contiguous keyword presence in the title or short non-synopsis subtitle header.
+	subHeader := extractSubtitleHeader(raw.Subtitle, pluginType)
+	for _, al := range aliases {
+		if textMatchesAlias(raw.Title, al) {
+			return true, 65
+		}
+		if subHeader != "" && textMatchesAlias(subHeader, al) {
+			return true, 60
+		}
+	}
+
+	// Level 3: cross-script tolerance when caller searched only in CJK (without original_title)
+	// and a non-TG source (e.g. PT/BT/PanSou) returned a pure-English release title with no year/kind conflict.
+	if !strings.EqualFold(pluginType, "tg") {
+		hasCJKQuery := false
+		hasLatinQuery := false
+		for _, al := range aliases {
+			if containsCJKRunes(al) {
+				hasCJKQuery = true
+			}
+			if containsLatinRunes(al) {
+				hasLatinQuery = true
+			}
+		}
+		if hasCJKQuery && !hasLatinQuery && !containsCJKRunes(raw.Title) && !containsCJKRunes(subHeader) {
+			return true, 45
+		}
+	}
+
+	return false, 0
 }
 
 func mergeDuplicateSearchResult(dst *activeSearchResultItem, incoming activeSearchResultItem) {
@@ -1317,6 +1765,22 @@ func mergeDuplicateSearchResult(dst *activeSearchResultItem, incoming activeSear
 	}
 	if incoming.PublishedAt > dst.PublishedAt {
 		dst.PublishedAt = incoming.PublishedAt
+	}
+	if incoming.RelevanceScore > dst.RelevanceScore {
+		dst.RelevanceScore = incoming.RelevanceScore
+	}
+}
+
+func activeSearchRelevanceTier(score int) int {
+	switch {
+	case score >= 70:
+		return 0
+	case score >= 55:
+		return 1
+	case score >= 30:
+		return 2
+	default:
+		return 3
 	}
 }
 
@@ -1355,6 +1819,10 @@ func resolutionRank(res string) int {
 
 func sortActiveSearchResults(items []activeSearchResultItem) {
 	sort.SliceStable(items, func(i, j int) bool {
+		ti, tj := activeSearchRelevanceTier(items[i].RelevanceScore), activeSearchRelevanceTier(items[j].RelevanceScore)
+		if ti != tj {
+			return ti < tj
+		}
 		ri, rj := activeSearchKindRank(items[i]), activeSearchKindRank(items[j])
 		if ri != rj {
 			return ri < rj
@@ -1362,6 +1830,17 @@ func sortActiveSearchResults(items []activeSearchResultItem) {
 		resi, resj := resolutionRank(items[i].Parsed.Resolution), resolutionRank(items[j].Parsed.Resolution)
 		if resi != resj {
 			return resi > resj
+		}
+		// Prefer already-unlocked / zero-cost items over paid-unlock items at equal rank & resolution.
+		ci, cj := 0, 0
+		if items[i].RequiresUnlock {
+			ci = items[i].UnlockCost
+		}
+		if items[j].RequiresUnlock {
+			cj = items[j].UnlockCost
+		}
+		if ci != cj {
+			return ci < cj
 		}
 		si, sj := 0, 0
 		if items[i].Seeders != nil {

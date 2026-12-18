@@ -112,6 +112,21 @@ func TestToPluginRPCConfigWithSystemProxyInheritance(t *testing.T) {
 		}
 	})
 
+	t.Run("Dian115 source inherits system proxy by default", func(t *testing.T) {
+		inst := gcfg.PluginInstance{
+			ID:      "dian115-main",
+			Type:    "dian115",
+			BaseURL: "https://m.dian115.com",
+		}
+		rpcCfg := toPluginRPCConfigWithSystem(inst, sysProxy)
+		if got := extraStringValue(rpcCfg.Extra, "proxy_url"); got != sysProxy {
+			t.Fatalf("expected dian115 source to inherit system proxy, got %q", got)
+		}
+		if got := extraStringValue(rpcCfg.Extra, "_proxy_source"); got != "system" {
+			t.Fatalf("expected _proxy_source=system, got %q", got)
+		}
+	})
+
 	t.Run("Storage driver does not inherit system proxy", func(t *testing.T) {
 		inst := gcfg.PluginInstance{
 			ID:       "115-main",

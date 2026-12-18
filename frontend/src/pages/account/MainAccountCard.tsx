@@ -3,11 +3,14 @@
  * 避免重复渲染多张相同容量的主账号大卡，底部以紧凑标签条直显各端状态与快速入口。
  */
 import { memo, useState } from "react"
-import { Loader2, Plus, QrCode, RefreshCw, Settings } from "lucide-react"
+import { AlertTriangle, Loader2, Plus, QrCode, RefreshCw, Settings } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { formatSize, type CookieEntry } from "@/lib/config"
 import type { AccountInfoData } from "@/features/account/types"
 import {
+  detectDistinctCookieUIDs,
+  detectDuplicateSSOEntConflicts,
+  extract115SSOEnt,
   extract115UserID,
   inferCookieAppLabel,
   isSlotActive,
@@ -47,7 +50,15 @@ const MainAccountCard = memo(function MainAccountCard({
   const activeCount = mainCookies.filter(isSlotActive).length
   const totalCount = mainCookies.length
   const hasAnyCookie = mainCookies.some(c => Boolean(c.cookie?.trim()))
-  const uid = mainCookies.map(c => extract115UserID(c.cookie)).find(Boolean) || ""
+  const distinctUIDs = detectDistinctCookieUIDs(mainCookies)
+  const hasMixedUIDs = distinctUIDs.length > 1
+  const ssoentConflicts = detectDuplicateSSOEntConflicts(mainCookies)
+  const conflictSlotIndices = new Set(ssoentConflicts.flatMap(c => c.indices))
+  const firstActiveUID = mainCookies.filter(isSlotActive).map(c => extract115UserID(c.cookie)).find(Boolean)
+  const authoritativeUID = info?.user_id !== undefined && info?.user_id !== null && String(info.user_id).trim() !== ""
+    ? String(info.user_id).trim()
+    : ""
+  const uid = authoritativeUID || firstActiveUID || distinctUIDs[0] || ""
   const pct = info && info.total_size > 0 ? Math.min((info.used_size / info.total_size) * 100, 100) : 0
   const barToneClass = pct >= 88 ? "bg-destructive" : pct >= 72 ? "bg-warning" : "bg-gradient-to-r from-primary to-teal-500"
   const pctToneClass = pct >= 88 ? "text-destructive" : pct >= 72 ? "text-warning" : "text-teal-600 dark:text-teal-400"
@@ -172,30 +183,64 @@ const MainAccountCard = memo(function MainAccountCard({
         </div>
       </div>
 
+      {/* Multi-UID or Same-Terminal Conflict Alerts */}
+      {(hasMixedUIDs || ssoentConflicts.length > 0) && (
+        <div className="space-y-1.5 border-t border-warning/30 bg-warning/8 px-4 py-2 text-[11.5px] text-warning">
+          {hasMixedUIDs && (
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                检测到主账号列表混入了 {distinctUIDs.length} 个不同 115 UID（{distinctUIDs.join("、")}），可能导致空间显示错乱与 302 路径缓存串号。建议主账号仅保留同一 115 账号的多端 Cookie，其余账号请移至下方访客小号池。
+              </span>
+            </div>
+          )}
+          {ssoentConflicts.length > 0 && (
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                检测到同账号配置了多个相同终端类型的在线 Cookie（
+                {ssoentConflicts.map(c => `${c.appLabel}/${c.ssoent} · 槽位 ${c.indices.map(i => `#${i + 1}`).join("+")}`).join("；")}
+                ），115 服务端可能互相踢下线，建议改用不同客户端（如 Web / iOS / Android / TV）扫码。
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Bottom Multi-Cookie Slot Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-muted/35 px-4 py-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
           <span className="mr-0.5 text-[11px] font-semibold text-muted-foreground">多端轮询 Cookie</span>
           {mainCookies.map((slot, si) => {
             const hasVal = Boolean(slot.cookie?.trim())
+            const slotUID = extract115UserID(slot.cookie)
+            const slotSSOEnt = extract115SSOEnt(slot.cookie)
+            const isConflictingSlot = conflictSlotIndices.has(si)
             const appLabel = inferCookieAppLabel(slot.name, slot.cookie) || slot.name?.trim() || `Cookie #${si + 1}`
-            const dotClass = !hasVal ? "bg-warning" : slot.enabled ? "bg-success" : "bg-destructive"
+            const dotClass = !hasVal ? "bg-warning" : !slot.enabled ? "bg-destructive" : isConflictingSlot ? "bg-warning" : "bg-success"
             const pillClass = !hasVal
               ? "border-dashed border-border text-warning bg-transparent"
-              : slot.enabled
-                ? "border-border/80 bg-card text-foreground hover:border-primary/40 hover:text-primary"
-                : "border-border/60 bg-transparent text-muted-foreground opacity-65 hover:opacity-100"
+              : !slot.enabled
+                ? "border-border/60 bg-transparent text-muted-foreground opacity-65 hover:opacity-100"
+                : isConflictingSlot
+                  ? "border-warning/60 bg-warning/10 text-foreground hover:border-warning"
+                  : "border-border/80 bg-card text-foreground hover:border-primary/40 hover:text-primary"
 
             return (
               <button
                 key={`main-slot-${si}`}
                 type="button"
-                title={`${slot.name || `Cookie #${si + 1}`} · ${!hasVal ? "待填写" : slot.enabled ? "已启用" : "已禁用"} · 点击管理`}
+                title={`${slot.name || `Cookie #${si + 1}`}${slotUID ? ` · UID ${slotUID}` : ""}${slotSSOEnt ? ` (${slotSSOEnt})` : ""} · ${!hasVal ? "待填写" : slot.enabled ? "已启用" : "已禁用"}${isConflictingSlot ? " · 同终端类型冲突" : ""} · 点击管理`}
                 onClick={() => onOpenCredentials(si)}
-                className={`inline-flex h-[23px] max-w-[180px] items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-all ${pillClass}`}
+                className={`inline-flex h-[23px] max-w-[210px] items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-all ${pillClass}`}
               >
                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
                 <span className="truncate">{appLabel}</span>
+                {hasMixedUIDs && slotUID && (
+                  <span className="shrink-0 rounded bg-warning/15 px-1 font-mono text-[9.5px] leading-[15px] text-warning">
+                    {slotUID}
+                  </span>
+                )}
                 <span className="shrink-0 rounded bg-muted px-1 font-mono text-[9.5px] leading-[15px] text-muted-foreground">
                   {!hasVal ? "待填" : !slot.enabled ? "停用" : `#${si + 1}`}
                 </span>
@@ -211,7 +256,7 @@ const MainAccountCard = memo(function MainAccountCard({
             添加 Cookie
           </button>
         </div>
-        <span className="hidden text-[11px] text-muted-foreground sm:inline">同账号多端自动轮询 · 异常自动降级</span>
+        <span className="hidden text-[11px] text-muted-foreground sm:inline">同账号多端共享限流配额与风控冷却 · 用于并发播放分担与单端掉线热备</span>
       </div>
     </div>
   )

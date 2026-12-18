@@ -51,6 +51,26 @@ func (m *Manager) resetDirSyncState() {
 	m.dirSync = nil
 }
 
+func (m *Manager) getDirSyncState(driverName string) *hexpoolDirSyncState {
+	if m.dirSync == nil {
+		return nil
+	}
+	return m.dirSync[driverName]
+}
+
+func (m *Manager) setDirSyncState(driverName string, state *hexpoolDirSyncState) {
+	if m.dirSync == nil {
+		m.dirSync = make(map[string]*hexpoolDirSyncState)
+	}
+	m.dirSync[driverName] = state
+}
+
+func (m *Manager) deleteDirSyncState(driverName string) {
+	if m.dirSync != nil {
+		delete(m.dirSync, driverName)
+	}
+}
+
 func (m *Manager) tryIncrementalDirsSync(
 	ctx context.Context,
 	cfg gcfg.HexPoolConfig,
@@ -64,7 +84,7 @@ func (m *Manager) tryIncrementalDirsSync(
 	if !ok {
 		return false, nil
 	}
-	state := m.dirSync
+	state := m.getDirSyncState(resolvedName)
 	dirsKey := buildPublishDirsKey(validDirs)
 	reconcileInterval := m.fullReconcileInterval
 	if reconcileInterval <= 0 {
@@ -108,9 +128,6 @@ func (m *Manager) tryIncrementalDirsSync(
 			return nil
 		}
 		if strings.TrimSpace(pub.DriverName) != resolvedName {
-			return nil
-		}
-		if strings.EqualFold(pub.PublishOrigin, "manual") {
 			return nil
 		}
 		return pub
@@ -206,7 +223,7 @@ func (m *Manager) tryIncrementalDirsSync(
 				Quality:       meta.Quality,
 				Source:        meta.Source,
 				VideoCodec:    meta.VideoCodec,
-				PublishOrigin: "dirs",
+				PublishOrigin: "strm",
 				PublishedAt:   now,
 				Enabled:       true,
 			}
@@ -280,8 +297,6 @@ func (m *Manager) tryIncrementalDirsSync(
 		}
 	}
 
-	summary.LocalEnabled = int(m.store.HexPool.CountEnabledPublished(m.store.DB))
-	summary.Incremental = true
 	if strings.TrimSpace(page.Cursor) != "" {
 		state.cursor = strings.TrimSpace(page.Cursor)
 	}

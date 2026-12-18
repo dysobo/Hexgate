@@ -17,6 +17,18 @@ func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorg
 	if s.store == nil {
 		return nil, fmt.Errorf("database not initialized")
 	}
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("当前已有识别整理任务正在运行，请稍后再执行手动重整理")
+	}
+	s.running = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+	}()
 	record, err := s.store.GetOrganizerRecord(id)
 	if err != nil {
 		return nil, err
@@ -134,6 +146,9 @@ func (s *Service) ReorganizeRecord(ctx context.Context, id uint, req ManualReorg
 		return nil, err
 	}
 	if file.PickCode != "" && s.store.PathPickCodes != nil {
+		if oldPath := cleanRemotePath(firstNonEmptyOrg(record.CurrentPath, record.TargetPath)); oldPath != "" && oldPath != cleanRemotePath(finalPath) && s.store.DB != nil {
+			_ = s.store.DB.Where("path IN ?", []string{oldPath, "/" + oldPath}).Delete(&database.PathPickCode{}).Error
+		}
 		if err := s.store.SetPathPickCode(finalPath, file.PickCode); err != nil {
 			s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.pickcode_cache_failed").
 				Narrative("更新手动整理后文件的 PickCode 缓存失败").

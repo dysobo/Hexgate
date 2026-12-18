@@ -22,10 +22,12 @@ import {
   type ConfigData,
   type StrmTask,
   defaultConfig,
+  formatCloudDriverDisplayName,
   getErrorMessage,
   hasActiveCloudStorage,
   listCloudDriverOptions,
   mergeDefaults,
+  resolveCloudDriverOptionValue,
 } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
@@ -255,10 +257,10 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-medium text-muted-foreground">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground break-words">
             共 {config.strm.tasks.length} 个 STRM 任务 · 默认输出至{" "}
-            <span className="font-mono text-foreground">{defaultOutRoot}</span>
+            <span className="break-all font-mono text-foreground">{defaultOutRoot}</span>
           </span>
         </div>
         <div className="flex items-center gap-2">
@@ -298,7 +300,7 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
                         {task.name || `STRM 任务 #${i + 1}`}
                       </span>
                       <Badge variant="outline">
-                        {task.driver_name?.trim() || "默认存储"}
+                        {formatCloudDriverDisplayName(driverOptions, task.driver_name, "默认存储")}
                       </Badge>
                       {task.schedule && (
                         <Badge variant="primary" className="gap-1">
@@ -403,26 +405,32 @@ export default function StrmTaskPage({ embedded = false }: { embedded?: boolean 
               />
             </div>
 
-            <div className="space-y-1.5">
-              <Label>云存储源</Label>
-              <Select
-                value={editingTask.driver_name?.trim() ? editingTask.driver_name : "__default__"}
-                onValueChange={v => updateTask(editingIndex, "driver_name", v === "__default__" ? "" : v)}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="自动（默认存储）" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__default__">自动（优先 115，否则默认云存储）</SelectItem>
-                  {driverOptions.map(opt => (
-                    <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
-                  ))}
-                  {editingTask.driver_name?.trim() && !driverOptions.some(opt => opt.value === editingTask.driver_name) && (
-                    <SelectItem value={editingTask.driver_name}>{editingTask.driver_name}（未匹配到已启用配置）</SelectItem>
-                  )}
-                </SelectContent>
-              </Select>
-            </div>
+            {(() => {
+              const resolvedDriver = resolveCloudDriverOptionValue(driverOptions, editingTask.driver_name)
+              const hasMatchedDriver = resolvedDriver !== "" && driverOptions.some(opt => opt.value === resolvedDriver)
+              return (
+                <div className="space-y-1.5">
+                  <Label>云存储源</Label>
+                  <Select
+                    value={resolvedDriver || "__default__"}
+                    onValueChange={v => updateTask(editingIndex, "driver_name", v === "__default__" ? "" : v)}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="自动（默认存储）" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__default__">自动（优先 115，否则默认云存储）</SelectItem>
+                      {driverOptions.map(opt => (
+                        <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                      ))}
+                      {resolvedDriver && !hasMatchedDriver && (
+                        <SelectItem value={resolvedDriver}>{resolvedDriver}（未匹配到已启用配置）</SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )
+            })()}
 
             <div className="space-y-1.5">
               <Label>云端来源目录</Label>

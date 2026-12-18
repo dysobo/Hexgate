@@ -2,6 +2,7 @@ import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react
 import {
   Activity,
   AppWindow,
+  CalendarCheck,
   Check,
   Copy,
   Database,
@@ -71,6 +72,7 @@ const PRIMARY_FIELD_KEYS: Record<string, Set<string>> = {
   pansou: new Set(["base_url", "token", "cloud_types"]),
   anime: new Set(["site", "subgroups", "exclude_keywords"]),
   tg: new Set(["channels", "cloud_types"]),
+  dian115: new Set(["base_url", "username", "password", "auto_unlock_paid", "daily_point_budget", "signin_mode"]),
   pt: new Set(["site_id", "base_url", "token", "passkey", "rss_url"]),
 }
 
@@ -127,6 +129,13 @@ function sourceTypeMeta(type: string) {
         desc: "对接自托管 PanSou，一键聚合多网盘分享资源",
         iconClass: "bg-sky-500/12 text-sky-600 dark:text-sky-400",
       }
+    case "dian115":
+      return {
+        short: "颠",
+        label: "颠影 115 影视库",
+        desc: "按 TMDB 精准检索 115 分享与离线资源，支持延迟积分解锁与签到",
+        iconClass: "bg-violet-500/12 text-violet-600 dark:text-violet-400",
+      }
     default:
       return {
         short: type.slice(0, 2).toUpperCase(),
@@ -169,6 +178,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
   const [jitterRatio, setJitterRatio] = useState("0.2")
   const [fieldValues, setFieldValues] = useState<Record<string, string | number | boolean>>({})
   const [editingHasToken, setEditingHasToken] = useState(false)
+  const [editingHasPassword, setEditingHasPassword] = useState(false)
   const [editingHasPasskey, setEditingHasPasskey] = useState(false)
   const [editingAutoRSSURL, setEditingAutoRSSURL] = useState("")
   const [discoveringFormRSS, setDiscoveringFormRSS] = useState(false)
@@ -183,6 +193,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
 
   const [diagTarget, setDiagTarget] = useState<string>("")
   const [diagResult, setDiagResult] = useState<{ name: string; data: SourceDiagnoseResponse } | null>(null)
+  const [checkinTarget, setCheckinTarget] = useState<string>("")
 
   const [historyTarget, setHistoryTarget] = useState<PluginInstance | null>(null)
   const [historyLoading, setHistoryLoading] = useState(false)
@@ -238,7 +249,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
   }, [generalInstances.length, ptInstances.length, onCountsChange])
 
   const generalPlugins = useMemo(() => {
-    const order = ["anime", "tg", "pansou"]
+    const order = ["dian115", "anime", "tg", "pansou"]
     return plugins
       .filter(p => p.id !== "pt")
       .sort((a, b) => {
@@ -313,6 +324,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
     setSelectedPlugin(plugin)
     setEditingId("")
     setEditingHasToken(false)
+    setEditingHasPassword(false)
     setEditingHasPasskey(false)
     setEditingAutoRSSURL("")
     setName(`${plugin.manifest.display_name}`)
@@ -332,6 +344,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
     setSelectedPlugin(plug)
     setEditingId(inst.id)
     setEditingHasToken(Boolean(inst.token))
+    setEditingHasPassword(Boolean(inst.password))
     setEditingHasPasskey(Boolean(getExtraString(inst, "passkey")))
     setEditingAutoRSSURL(getExtraString(inst, "auto_rss_url"))
     setName(inst.name)
@@ -374,6 +387,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
     setSelectedPlugin(ptPlugin)
     setEditingId("")
     setEditingHasToken(false)
+    setEditingHasPassword(false)
     setEditingHasPasskey(false)
     setEditingAutoRSSURL("")
     setName(site.name || site.id)
@@ -405,6 +419,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
     setSelectedPlugin(ptPlugin)
     setEditingId("")
     setEditingHasToken(false)
+    setEditingHasPassword(false)
     setEditingHasPasskey(false)
     setEditingAutoRSSURL("")
     setName(adapter.name || adapter.id)
@@ -753,6 +768,33 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
     [plugins],
   )
 
+  const pluginSupportsCheckin = useCallback(
+    (pluginType: string) => {
+      const plug = plugins.find(p => p.id === pluginType)
+      return Boolean(plug?.manifest.actions?.some(a => a.id === "checkin"))
+    },
+    [plugins],
+  )
+
+  const runCheckin = async (inst: PluginInstance) => {
+    setCheckinTarget(inst.id)
+    try {
+      const res = await apiFetch(
+        `/api/plugins/${encodeURIComponent(inst.type)}/instances/${encodeURIComponent(inst.id)}/actions/checkin`,
+        { method: "POST", body: JSON.stringify({}) },
+      )
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(json.error || `签到失败 (HTTP ${res.status})`)
+      }
+      toast({ variant: "success", text: json.message || "签到成功" })
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "签到失败") })
+    } finally {
+      setCheckinTarget("")
+    }
+  }
+
   const fetchHistoryStatus = useCallback(
     async (inst: PluginInstance, silent = false) => {
       if (!silent) setHistoryLoading(true)
@@ -810,7 +852,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
     try {
       const pages = Math.max(1, Math.min(200, Number(backfillPages) || 20))
       const res = await apiFetch(
-        `/api/plugins/${encodeURIComponent(historyTarget.type)}/instances/${encodeURIComponent(historyTarget.id)}/actions/backfill_history`,
+        `/api/plugins/${encodeURIComponent(historyTarget.type)}/instances/${encodeURIComponent(historyTarget.id)}/actions/start_backfill`,
         { method: "POST", body: JSON.stringify({ max_pages: pages, reset: backfillReset }) },
       )
       const json = await res.json().catch(() => ({}))
@@ -899,6 +941,9 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
           {f.required ? <span className="ml-1 text-rose-500">*</span> : null}
         </Label>
         {f.key === "token" && editingHasToken && String(fieldValues.token ?? "") === "" && (
+          <span className="text-[11px] text-emerald-600 dark:text-emerald-400">已保存（留空不变）</span>
+        )}
+        {f.key === "password" && editingHasPassword && String(fieldValues.password ?? "") === "" && (
           <span className="text-[11px] text-emerald-600 dark:text-emerald-400">已保存（留空不变）</span>
         )}
         {f.key === "passkey" && editingHasPasskey && String(fieldValues.passkey ?? "") === "" && (
@@ -1053,10 +1098,10 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                     </button>
                   ))}
                 </div>
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                <div className="relative w-full sm:w-auto">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                   <Input
-                    className="h-7 w-40 pl-7.5 text-xs"
+                    className="h-8 sm:h-7 w-full sm:w-40 pl-7.5 text-xs"
                     placeholder="搜索名称或站点..."
                     value={generalSearch}
                     onChange={e => setGeneralSearch(e.target.value)}
@@ -1189,6 +1234,18 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                             索引
                           </Button>
                         )}
+                        {pluginSupportsCheckin(inst.type) && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2 text-xs"
+                            disabled={checkinTarget === inst.id}
+                            onClick={() => void runCheckin(inst)}
+                          >
+                            <CalendarCheck className="mr-1 h-3.5 w-3.5" />
+                            {checkinTarget === inst.id ? "签到中..." : "签到"}
+                          </Button>
+                        )}
                         <Button
                           size="sm"
                           variant="ghost"
@@ -1266,10 +1323,10 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
                       </button>
                     ))}
                   </div>
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                  <div className="relative w-full sm:w-auto">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                     <Input
-                      className="h-7 w-40 pl-7.5 text-xs"
+                      className="h-8 sm:h-7 w-full sm:w-40 pl-7.5 text-xs"
                       placeholder="筛选站点..."
                       value={ptSearch}
                       onChange={e => setPtSearch(e.target.value)}
@@ -1569,7 +1626,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
         }}
         title={editingId ? `编辑：${name || "资源源"}` : `新增 ${selectedPlugin?.manifest.display_name || "资源源"}`}
         description="所有凭据仅保存在本机配置中"
-        width="max-w-xl"
+        width="576px"
       >
         <div className="flex flex-col gap-4 pb-2 text-xs">
           {/* Core Identity & Switch */}
@@ -1595,6 +1652,7 @@ export default function SourcePluginsPanel({ view = "general", tabBar, onChanged
               values={fieldValues}
               savedSecretKeys={[
                 ...(editingHasToken ? ["token"] : []),
+                ...(editingHasPassword ? ["password"] : []),
                 ...(editingHasPasskey ? ["passkey"] : []),
               ]}
               onChange={nextVals => {

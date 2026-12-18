@@ -361,8 +361,8 @@ export function ReplaceTrackerDialog({
               value={scope}
               onChange={setScope}
               options={[
-                { value: "selected", label: `仅已选任务 (${selectedHashes.length})` },
-                { value: "all", label: `当前下载器全部 (${allTasks.length})` },
+                { value: "selected", label: `仅已选 (${selectedHashes.length})` },
+                { value: "all", label: `全部任务 (${allTasks.length})` },
               ]}
               className="w-full grid grid-cols-2"
             />
@@ -492,7 +492,7 @@ export function BatchStrategyDialog({
             <div className="space-y-3.5">
               <div className="rounded-xl border border-border bg-card p-3 space-y-2">
                 <div className="text-xs font-semibold text-foreground">队列优先级调整</div>
-                <div className="grid grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                   <Button size="xs" variant="outline" disabled={busy} onClick={() => void onQueueAction("top")}>
                     <ArrowUpToLine className="mr-1 h-3 w-3" />
                     置顶

@@ -39,15 +39,17 @@ func (f *fakeSourceCatalog) FetchSourcePayload(ctx context.Context, instanceID s
 }
 
 type fakeDeliveryBackend struct {
-	provider        string
-	shareFilesByURL map[string][]ShareFileEntry
-	shareErrByURL   map[string]error
-	transferReqs    []ShareTransferRequest
-	offlineReqs     []CloudOfflineRequest
-	offlineStatus   CloudOfflineStatus
-	stageReqs       []StageUploadRequest
-	stageErr        error
-	onStageUpload   func(req StageUploadRequest)
+	provider             string
+	shareFilesByURL      map[string][]ShareFileEntry
+	shareErrByURL        map[string]error
+	transferReqs         []ShareTransferRequest
+	offlineReqs          []CloudOfflineRequest
+	offlineStatus        CloudOfflineStatus
+	offlineCompleteReqs  []CloudOfflineCompleteRequest
+	offlineCompleteJobID uint
+	stageReqs            []StageUploadRequest
+	stageErr             error
+	onStageUpload        func(req StageUploadRequest)
 }
 
 func (f *fakeDeliveryBackend) StorageProvider(string) string     { return f.provider }
@@ -75,6 +77,10 @@ func (f *fakeDeliveryBackend) SubmitCloudOffline(_ context.Context, req CloudOff
 }
 func (f *fakeDeliveryBackend) CheckCloudOffline(_ context.Context, _, _, _ string) (CloudOfflineStatus, error) {
 	return f.offlineStatus, nil
+}
+func (f *fakeDeliveryBackend) CompleteCloudOfflinePipeline(_ context.Context, req CloudOfflineCompleteRequest) (uint, error) {
+	f.offlineCompleteReqs = append(f.offlineCompleteReqs, req)
+	return f.offlineCompleteJobID, nil
 }
 func (f *fakeDeliveryBackend) UploadStagedDir(_ context.Context, req StageUploadRequest) (*StageUploadOutcome, error) {
 	f.stageReqs = append(f.stageReqs, req)
@@ -367,5 +373,105 @@ func TestPhase2CloudOfflineSubmitAndTimeoutFallback(t *testing.T) {
 	after, _ := svc.GetSubscriptionDetail(detail.ID)
 	if after.WantedItems[0].Status != database.WantedStatusWanted {
 		t.Fatalf("expected wanted unit released back to wanted for fallback, got %s", after.WantedItems[0].Status)
+	}
+}
+
+func TestBuildPipelineHintClearsSeasonNumberForMultiSeasonUnits(t *testing.T) {
+	svc := &Service{}
+	sub := &database.Subscription{ID: 1}
+	media := &database.MediaItem{Kind: "tv", TMDBID: 100, Title: "Demo Show", Year: 2024}
+
+	singleSeason := svc.buildPipelineHint(sub, media, []database.SubscriptionWantedItem{
+		{SeasonNumber: 2, EpisodeNumber: 1},
+		{SeasonNumber: 2, EpisodeNumber: 2},
+	})
+	if singleSeason.SeasonNumber == nil || *singleSeason.SeasonNumber != 2 {
+		t.Fatalf("single season hint = %v, want 2", singleSeason.SeasonNumber)
+	}
+
+	multiSeason := svc.buildPipelineHint(sub, media, []database.SubscriptionWantedItem{
+		{SeasonNumber: 1, EpisodeNumber: 12},
+		{SeasonNumber: 2, EpisodeNumber: 1},
+	})
+	if multiSeason.SeasonNumber != nil {
+		t.Fatalf("multi season hint must have nil SeasonNumber, got %d", *multiSeason.SeasonNumber)
+	}
+}
+
+func TestPollCloudOfflineCompletedTriggersLockedPipeline(t *testing.T) {
+	meta := &fakeMetaProvider{
+		details: map[int]*organizer.TMDBSubscriptionDetails{
+			42: {
+				Kind:             "movie",
+				TMDBID:           42,
+				Title:            "流浪地球2",
+				Year:             2023,
+				OriginalLanguage: "zh",
+				OriginCountries:  []string{"CN"},
+				Status:           "Released",
+				ReleaseDate:      "2023-01-22",
+			},
+		},
+	}
+	svc, _ := newTestService(t, meta)
+	cfg := &gcfg.Config{
+		Organizer: gcfg.OrganizerConfig{TMDBAPIKey: "demo"},
+		Subscription: gcfg.SubscriptionConfig{
+			Enabled:          true,
+			DefaultStorageID: "115-main",
+		},
+	}
+	svc.cfgGetter = func() *gcfg.Config { return cfg }
+
+	delivery := &fakeDeliveryBackend{
+		provider:             "115",
+		offlineStatus:        CloudOfflineStatus{State: "completed", Percent: 100, Message: "The.Wandering.Earth.II.2023.2160p"},
+		offlineCompleteJobID: 555,
+	}
+	svc.SetDeliveryBackend(delivery)
+
+	detail, _, err := svc.CreateSubscription(context.Background(), CreateSubscriptionRequest{
+		Kind:            "movie",
+		TMDBID:          42,
+		TargetStorageID: "115-main",
+		DeliveryOrder:   []string{"cloud_offline"},
+	})
+	if err != nil {
+		t.Fatalf("create sub: %v", err)
+	}
+
+	sum, err := svc.IngestSourceItems(context.Background(), "pansou-1", []vfsplugin.SourceItem{{
+		ExternalID:  "mag-complete-1",
+		SourceKind:  "magnet",
+		Provider:    "magnet",
+		Title:       "流浪地球2 2023 2160p WEB-DL",
+		DownloadURL: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		TMDBID:      42,
+	}}, true)
+	if err != nil || sum.Dispatched != 1 {
+		t.Fatalf("expected cloud offline dispatch, sum=%+v err=%v", sum, err)
+	}
+
+	completed, timedOut, err := svc.PollCloudOfflineAttempts(context.Background())
+	if err != nil || completed != 1 || timedOut != 0 {
+		t.Fatalf("PollCloudOfflineAttempts = (%d, %d, %v), want (1, 0, nil)", completed, timedOut, err)
+	}
+	if len(delivery.offlineCompleteReqs) != 1 {
+		t.Fatalf("expected 1 CompleteCloudOfflinePipeline call, got %d", len(delivery.offlineCompleteReqs))
+	}
+	req := delivery.offlineCompleteReqs[0]
+	if req.ItemName != "The.Wandering.Earth.II.2023.2160p" || req.PipelineHint.TMDBID != 42 || req.PipelineHint.MediaType != "movie" {
+		t.Fatalf("unexpected CompleteCloudOfflinePipeline req: %+v", req)
+	}
+	after, _ := svc.GetSubscriptionDetail(detail.ID)
+	if after.WantedItems[0].Status != database.WantedStatusOrganizing {
+		t.Fatalf("expected wanted status organizing after locked offline pipeline enqueue, got %s", after.WantedItems[0].Status)
+	}
+	var dbWanted database.SubscriptionWantedItem
+	if err := svc.store.DB.First(&dbWanted, after.WantedItems[0].ID).Error; err != nil {
+		t.Fatalf("load wanted item: %v", err)
+	}
+	if dbWanted.PipelineJobID == nil || *dbWanted.PipelineJobID != 555 {
+		t.Fatalf("expected wanted PipelineJobID = 555, got %v", dbWanted.PipelineJobID)
 	}
 }

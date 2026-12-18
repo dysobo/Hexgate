@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react"
+import { createPortal } from "react-dom"
 import QRCode from "qrcode"
 import { apiFetch } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
@@ -152,7 +153,7 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
 
   const currentStatus = statusConfig[status]
 
-  return (
+  return createPortal(
     <div className="fixed inset-0 z-[1030] flex items-center justify-center">
       <div data-ui-slot="dialog-overlay" className="absolute inset-0 bg-slate-950/42" onClick={onClose} />
       <div data-ui-slot="dialog" className={`relative mx-3 w-full max-w-md max-h-[90dvh] overflow-y-auto ${uiStyles.glassPanel} shadow-xl`}>
@@ -202,6 +203,7 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
           </p>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   )
 }

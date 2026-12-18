@@ -198,19 +198,20 @@ export default function EmbyInvitesDialog({ open, onClose, groups }: Props) {
       onClose={onClose}
       title="Emby 一次性邀请链接"
       description="按媒体库授权范围生成自助注册链接，数据库仅存 SHA-256 哈希"
-      width="max-w-2xl"
+      width="672px"
     >
       <div className="space-y-5">
         {createdBanner && (
           <div className="rounded-2xl border border-success/35 bg-success/10 p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-xs font-semibold text-success">
-                <ShieldCheck className="h-4 w-4" />
-                新邀请链接已签发（仅展示这一次）
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-success">
+                <ShieldCheck className="h-4 w-4 shrink-0" />
+                <span>新邀请链接已签发（仅展示这一次）</span>
               </span>
               <Button
                 size="xs"
                 variant="outline"
+                className="shrink-0"
                 onClick={() => void copyLink(resolvedLink(createdBanner))}
               >
                 {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
@@ -425,9 +426,9 @@ export default function EmbyInvitesDialog({ open, onClose, groups }: Props) {
               {invites.map(inv => (
                 <div
                   key={inv.code}
-                  className="rounded-xl border border-border/70 bg-card/60 p-3 flex flex-wrap items-center justify-between gap-3"
+                  className="rounded-xl border border-border/70 bg-card/60 p-3 flex items-start justify-between gap-2.5"
                 >
-                  <div className="min-w-0 space-y-1">
+                  <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {statusBadge(inv.status)}
                       <span className="font-mono text-xs font-medium text-foreground">{inv.code}</span>
@@ -467,7 +468,7 @@ export default function EmbyInvitesDialog({ open, onClose, groups }: Props) {
                   <Button
                     size="xs"
                     variant="ghost"
-                    className="text-muted-foreground hover:text-destructive"
+                    className="shrink-0 text-muted-foreground hover:text-destructive"
                     onClick={() => void handleDelete(inv.code)}
                     disabled={deleteMutation.isPending}
                     title="删除邀请链接"

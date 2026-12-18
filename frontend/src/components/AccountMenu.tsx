@@ -96,7 +96,7 @@ export default function AccountMenu({
         className={cn(
           "flex items-center rounded-full border border-border bg-card p-1 text-left transition-all hover:border-[var(--hg-hairline-strong)] hover:bg-[hsl(var(--bg-card-hover))] cursor-pointer",
           open && "border-primary/50 bg-[var(--color-surface-active)]",
-          collapsed ? "justify-center" : "gap-2 pr-2.5"
+          collapsed ? "justify-center" : "sm:gap-2 sm:pr-2.5"
         )}
         aria-haspopup="menu"
         aria-expanded={open}

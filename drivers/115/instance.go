@@ -45,7 +45,7 @@ func newInstance115(plugin *Plugin115, cfg vfsplugin.InstanceConfig) (vfsplugin.
 		drv.SetProxy(proxy)
 	}
 	if budget := extraInt(cfg.Extra, "daily_budget"); budget > 0 {
-		p115.SetAccountDailyBudget(cfg.Name, budget)
+		p115.SetAccountDailyBudget(p115.QuotaKeyForCookie(cookie, cfg.Name), budget)
 	}
 	raw, _ := json.Marshal(map[string]string{"cookie": cookie})
 	if err := drv.FromJSON(raw); err != nil {
@@ -547,34 +547,11 @@ func (o *instance115Open) ExecuteAction(ctx context.Context, actionID string, _ 
 	if strings.TrimSpace(actionID) != "account_info" {
 		return nil, vfsplugin.NewError(vfsplugin.ErrCodeUnsupported, "unsupported action for open115 instance: %s", actionID)
 	}
-	if err := o.driver.LoginCheck(); err != nil {
-		return nil, map115Error("open115 login check", err)
-	}
 	info, err := o.driver.GetAccountInfo(ctx)
 	if err != nil {
 		return nil, map115Error("open115 account info", err)
 	}
-	data := map[string]any{
-		"user_name":  info.UserName,
-		"face":       info.Face,
-		"level_name": info.LevelName,
-		"expire":     info.Expire,
-		"total_size": info.TotalSize,
-		"used_size":  info.UsedSize,
-	}
-	if at := o.driver.GetAccessToken(); at != "" {
-		data["access_token"] = at
-	}
-	if rt := o.driver.GetRefreshToken(); rt != "" {
-		data["refresh_token"] = rt
-	}
-	if ei := o.driver.GetExpiresIn(); ei > 0 {
-		data["expires_in"] = ei
-		if obtained := o.driver.GetTokenObtainedAt(); obtained > 0 {
-			data["token_obtained_at"] = obtained
-		}
-	}
-	return &vfsplugin.ActionResponse{OK: true, Message: "获取 115 开放平台账号信息成功", Data: data}, nil
+	return &vfsplugin.ActionResponse{OK: true, Message: "获取 115 开放平台账号信息成功", Data: openAccountInfoData(o.driver, info)}, nil
 }
 
 var (

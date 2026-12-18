@@ -103,6 +103,17 @@ func ResolveConfiguredDriver(cfg *gcfg.Config, requestedName string, opts Resolv
 			if entry.Enabled && strings.TrimSpace(entry.Cookie) != "" && !strings.Contains(entry.Cookie, "请填写") {
 				return entry.Name, entry.Cookie, idx, true
 			}
+			// If the indexed cookie was disabled, try falling back to an active sibling of the same UID.
+			if uid := gcfg.Extract115CookieUID(entry.Cookie); uid != "" {
+				if acc := cfg.FindLogicalMain115Account("uid:" + uid); acc != nil {
+					for i := range cfg.Cookies.MainCookies {
+						if cfg.Cookies.MainCookies[i].Cookie == acc.Entry.Cookie {
+							return acc.Entry.Name, acc.Entry.Cookie, i, true
+						}
+					}
+					return acc.Entry.Name, acc.Entry.Cookie, -1, true
+				}
+			}
 			return "", "", -1, false
 		}
 		for i := range cfg.Cookies.MainCookies {
@@ -112,6 +123,16 @@ func ResolveConfiguredDriver(cfg *gcfg.Config, requestedName string, opts Resolv
 			}
 			if k != "" && strings.EqualFold(strings.TrimSpace(entry.Name), k) {
 				return entry.Name, entry.Cookie, i, true
+			}
+		}
+		if k != "" {
+			if acc := cfg.FindLogicalMain115Account(k); acc != nil {
+				for i := range cfg.Cookies.MainCookies {
+					if cfg.Cookies.MainCookies[i].Cookie == acc.Entry.Cookie {
+						return acc.Entry.Name, acc.Entry.Cookie, i, true
+					}
+				}
+				return acc.Entry.Name, acc.Entry.Cookie, -1, true
 			}
 		}
 		return "", "", -1, false

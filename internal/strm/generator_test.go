@@ -683,3 +683,40 @@ func TestDownloadMetadataFilesUsesProvidedCDNClient(t *testing.T) {
 		t.Fatalf("metadata content = %q, want %q", string(content), "from-cdn-client")
 	}
 }
+
+func TestGenerateForEntriesCustomStoragePreservesLeadingSlash(t *testing.T) {
+	outputDir := t.TempDir()
+	stats, err := GenerateForEntries(
+		context.Background(),
+		&fakeStrmDriver{},
+		"/Movies",
+		outputDir,
+		[]MediaEntry{{Path: "Movies/SciFi/Dune.mkv"}},
+		TaskConfig{
+			Name:        "alipan-movies",
+			Path:        "/Movies",
+			Mode:        "overwrite",
+			StorageName: "my-alipan",
+			StorageType: "alipan",
+		},
+		GenConfig{
+			RedirectHost: "http://192.168.10.50:2083",
+			MediaExtMap:  map[string]bool{".mkv": true},
+		},
+		func(string, ...interface{}) {},
+	)
+	if err != nil {
+		t.Fatalf("GenerateForEntries failed: %v", err)
+	}
+	if stats.Created != 1 {
+		t.Fatalf("expected 1 created strm, got %+v", stats)
+	}
+	gotBytes, err := os.ReadFile(filepath.Join(outputDir, "SciFi", "Dune.strm"))
+	if err != nil {
+		t.Fatalf("read generated strm: %v", err)
+	}
+	want := "http://192.168.10.50:2083/strm/api/302?storage=my-alipan&path=%2FMovies%2FSciFi%2FDune.mkv"
+	if strings.TrimSpace(string(gotBytes)) != want {
+		t.Fatalf("strm content = %q, want %q", strings.TrimSpace(string(gotBytes)), want)
+	}
+}

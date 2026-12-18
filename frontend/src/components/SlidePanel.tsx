@@ -14,6 +14,22 @@ type SlidePanelProps = {
   children: ReactNode
 }
 
+const TAILWIND_WIDTH_MAP: Record<string, string> = {
+  "max-w-md": "448px",
+  "max-w-lg": "512px",
+  "max-w-xl": "576px",
+  "max-w-2xl": "672px",
+  "max-w-3xl": "768px",
+  "max-w-4xl": "896px",
+  "max-w-5xl": "1024px",
+}
+
+function resolvePanelWidth(width?: string): string {
+  if (!width) return "min(640px, 100vw)"
+  const normalized = TAILWIND_WIDTH_MAP[width.trim()] ?? width.trim()
+  return `min(100vw, ${normalized})`
+}
+
 export default function SlidePanel({ open, onClose, title, description, header, width, children }: SlidePanelProps) {
   const panelRef = useRef<HTMLDivElement>(null)
 
@@ -53,19 +69,23 @@ export default function SlidePanel({ open, onClose, title, description, header, 
   return createPortal(
     <>
       <div
-        className={`fixed inset-0 z-[998] bg-black/32 backdrop-blur-xs transition-opacity duration-200 ${
-          open ? "opacity-100" : "pointer-events-none opacity-0"
+        aria-hidden={!open}
+        className={`fixed inset-0 z-[998] bg-black/32 backdrop-blur-xs transition-[opacity,visibility] duration-200 ${
+          open ? "visible opacity-100" : "invisible pointer-events-none opacity-0"
         }`}
       />
       <div
         ref={panelRef}
         data-ui-slot="slide-panel"
-        className={`fixed right-0 top-0 z-[999] flex h-dvh w-full max-w-full flex-col border-l border-[var(--hg-hairline-strong)] bg-background shadow-[var(--hg-shadow-elevated)] transition-transform duration-200 ease-out sm:max-w-[96vw] sm:rounded-l-2xl ${
-          open ? "translate-x-0" : "translate-x-full"
+        aria-hidden={!open}
+        className={`fixed right-0 top-0 z-[999] flex h-dvh w-full max-w-full flex-col bg-background transition-[transform,opacity,visibility,box-shadow] duration-200 ease-out sm:max-w-[96vw] sm:rounded-l-2xl ${
+          open
+            ? "visible translate-x-0 border-l border-[var(--hg-hairline-strong)] opacity-100 shadow-[var(--hg-shadow-elevated)]"
+            : "invisible pointer-events-none translate-x-full border-l-0 opacity-0 shadow-none"
         }`}
-        style={{ width: width ? `min(100vw, ${width})` : "min(640px, 100vw)" }}
+        style={{ width: resolvePanelWidth(width) }}
       >
-        <div className="hg-glass flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2 sm:px-6">
+        <div className="hg-glass pt-safe flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2 sm:px-6">
           {header || (
             <div className="min-w-0">
               <h2 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-foreground">{title}</h2>
@@ -76,7 +96,7 @@ export default function SlidePanel({ open, onClose, title, description, header, 
             <X className="h-4 w-4" />
           </Button>
         </div>
-        <div className="flex-1 overflow-y-auto p-4 pb-safe sm:p-6">
+        <div className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] sm:p-6 sm:pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))]">
           {children}
         </div>
       </div>

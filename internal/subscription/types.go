@@ -7,9 +7,9 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/subscription/matcher"
 )
 
-// DefaultDeliveryOrder prefers public cloud share channels before falling back to private HexPool assist.
+// DefaultDeliveryOrder prefers free public cloud shares first, then falls back to private
+// HexPool assist, then paid lazy-unlock cloud shares (e.g. Dian115 points), before offline/PT.
 var DefaultDeliveryOrder = []string{
-	"pinned_share",
 	"cloud_share",
 	"hexpool_rapid",
 	"cloud_offline",
@@ -144,6 +144,14 @@ type PrepareSeasonSummary struct {
 	EmbyOwned    int    `json:"emby_owned"`
 }
 
+// PrepareSourceOption describes one enabled subscription source selectable during preflight or editing.
+type PrepareSourceOption struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	PluginType   string   `json:"plugin_type"`
+	Capabilities []string `json:"capabilities,omitempty"`
+}
+
 // PrepareSubscriptionResult returns everything the Create Subscription modal needs.
 type PrepareSubscriptionResult struct {
 	Kind                 string                 `json:"kind"`
@@ -166,6 +174,7 @@ type PrepareSubscriptionResult struct {
 	SmartExplanation     string                 `json:"smart_explanation"`
 	DefaultStorageID     string                 `json:"default_storage_id"`
 	DefaultDeliveryOrder []string               `json:"default_delivery_order"`
+	AvailableSources     []PrepareSourceOption  `json:"available_sources,omitempty"`
 }
 
 type CreateSubscriptionRequest struct {
@@ -209,6 +218,7 @@ type UpdateSubscriptionRequest struct {
 	PinnedShares       []PinnedShare        `json:"pinned_shares,omitempty"`
 	HasPinnedShares    bool                 `json:"-"`
 	SourceIDs          []string             `json:"source_ids,omitempty"`
+	HasSourceIDs       bool                 `json:"-"`
 	DownloaderID       *string              `json:"downloader_id,omitempty"`
 }
 

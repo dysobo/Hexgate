@@ -367,6 +367,9 @@ func (b *serverDeliveryBackend) StorageProvider(storageID string) string {
 			return string(vfsplugin.Kind115)
 		}
 	}
+	if b.cfg.FindLogicalMain115Account(target) != nil {
+		return string(vfsplugin.Kind115)
+	}
 	return ""
 }
 
@@ -390,12 +393,46 @@ func (b *serverDeliveryBackend) manifestForStorage(storageID string) (vfsplugin.
 	return vfsplugin.Manifest{}, false
 }
 
+func (b *serverDeliveryBackend) isOpen115Storage(storageID string) bool {
+	if b.cfg == nil {
+		return false
+	}
+	target := strings.TrimSpace(storageID)
+	if target == "" {
+		return false
+	}
+	if inst := b.cfg.FindPluginInstance(target); inst != nil {
+		if pluginhost.NormalizePluginType(inst.Type) == string(vfsplugin.Kind115) {
+			if inst.Extra != nil {
+				if mode, ok := inst.Extra["auth_mode"].(string); ok {
+					lower := strings.ToLower(strings.TrimSpace(mode))
+					if lower == "open" || lower == "115open" || lower == "openapi" {
+						return true
+					}
+				}
+				hasOpenToken := strings.TrimSpace(fmt.Sprint(inst.Extra["access_token"])) != "" && strings.TrimSpace(fmt.Sprint(inst.Extra["access_token"])) != "<nil>"
+				hasCookie := strings.TrimSpace(fmt.Sprint(inst.Extra["cookie"])) != "" && strings.TrimSpace(fmt.Sprint(inst.Extra["cookie"])) != "<nil>"
+				if hasOpenToken && !hasCookie && strings.TrimSpace(inst.Token) == "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (b *serverDeliveryBackend) SupportsShareTransfer(storageID string) bool {
+	if b.isOpen115Storage(storageID) {
+		return false
+	}
 	m, ok := b.manifestForStorage(storageID)
 	return ok && m.HasCapability(vfsplugin.CapShareTransfer)
 }
 
 func (b *serverDeliveryBackend) SupportsOfflineDownload(storageID string) bool {
+	if b.isOpen115Storage(storageID) {
+		return false
+	}
 	m, ok := b.manifestForStorage(storageID)
 	return ok && m.HasCapability(vfsplugin.CapOfflineDownload)
 }
@@ -517,7 +554,7 @@ func (b *serverDeliveryBackend) TransferShare(ctx context.Context, req subscript
 		savePath = strings.TrimSpace(b.cfg.Organizer.ShareTransfer.SavePath)
 	}
 	if taskIndex < 0 && savePath != "" {
-		if idx, matched, findErr := findOrganizerTaskBySourcePath(b.cfg, savePath); findErr == nil {
+		if idx, matched, findErr := findOrganizerTaskBySourcePathForDriver(b.cfg, savePath, driverName); findErr == nil {
 			taskIndex = idx
 			task = matched
 		}
@@ -536,6 +573,9 @@ func (b *serverDeliveryBackend) TransferShare(ctx context.Context, req subscript
 	if len(req.FileIDs) > 0 {
 		params["file_ids"] = req.FileIDs
 	}
+	if len(req.FileNames) > 0 {
+		params["file_names"] = req.FileNames
+	}
 
 	resp, err := drv.ExecuteAction(ctx, "share_transfer", params)
 	if err != nil {
@@ -545,6 +585,9 @@ func (b *serverDeliveryBackend) TransferShare(ctx context.Context, req subscript
 	receivedIDs := stringSliceFromMap(resp.Data, "received_file_ids")
 	alreadyReceived, _ := resp.Data["already_received"].(bool)
 	topLevel := stringSliceFromMap(resp.Data, "top_level")
+	if len(topLevel) == 0 && len(req.FileNames) > 0 {
+		topLevel = req.FileNames
+	}
 	shareCode, _ := resp.Data["share_code"].(string)
 	receiveCode, _ := resp.Data["receive_code"].(string)
 
@@ -562,39 +605,66 @@ func (b *serverDeliveryBackend) TransferShare(ctx context.Context, req subscript
 			strmTasks = b.resolvePlaybackStrmTasks(task, req.PipelineHint.PlaybackStorageID, driverName)
 		}
 		autoOrganize := b.cfg.Organizer.ShareTransfer.AutoOrganize
-		autoSTRM := b.cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0
-		pipeReq := shareTransferRequest{
-			Link:           req.ShareURL,
-			SavePath:       savePath,
-			TMDBID:         req.PipelineHint.TMDBID,
-			MediaType:      req.PipelineHint.MediaType,
-			CanonicalTitle: req.PipelineHint.CanonicalTitle,
-			OriginalTitle:  req.PipelineHint.OriginalTitle,
-			Year:           req.PipelineHint.Year,
-			SeasonNumber:   req.PipelineHint.SeasonNumber,
-			Origin:         req.PipelineHint.Origin,
+		autoSTRM := (b.cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0) && autoOrganize
+		seasonNum := req.PipelineHint.SeasonNumber
+		if strings.EqualFold(strings.TrimSpace(req.PipelineHint.MediaType), "movie") {
+			seasonNum = nil
 		}
-		if pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, autoOrganize, autoSTRM); pErr == nil {
-			if cErr := store.CreateMediaPipelineJob(pipeJob); cErr == nil {
-				outcome.PipelineJobID = pipeJob.ID
-				snapID := recordPendingShareTransferTopLevel(taskIndex, savePath, shareCode, receiveCode, pipeJob.ID, topLevel)
-				if mErr := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); mErr == nil {
-					if (autoOrganize && snapID > 0) || autoSTRM {
-						enqueuePostShareTransferFlow(postShareTransferJob{
-							PipelineJobID:    pipeJob.ID,
-							TaskIndex:        taskIndex,
-							Task:             task,
-							StrmTasks:        strmTasks,
-							AutoOrganize:     autoOrganize && snapID > 0,
-							AutoGenerateStrm: autoSTRM,
-							TMDBID:           req.PipelineHint.TMDBID,
-							MediaType:        req.PipelineHint.MediaType,
-							SeasonNumber:     req.PipelineHint.SeasonNumber,
-							SnapshotID:       snapID,
-						})
-					}
-				}
-			}
+		pipeReq := shareTransferRequest{
+			Link:              req.ShareURL,
+			SavePath:          savePath,
+			SubscriptionID:    req.PipelineHint.SubscriptionID,
+			TMDBID:            req.PipelineHint.TMDBID,
+			MediaType:         req.PipelineHint.MediaType,
+			CanonicalTitle:    req.PipelineHint.CanonicalTitle,
+			OriginalTitle:     req.PipelineHint.OriginalTitle,
+			Year:              req.PipelineHint.Year,
+			SeasonNumber:      seasonNum,
+			Origin:            req.PipelineHint.Origin,
+			OverwriteExisting: req.PipelineHint.OverwriteExisting,
+		}
+		pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, autoOrganize, autoSTRM)
+		if pErr != nil {
+			hexlog.New("error", "subscription", "sub.share_pipeline_build_failed").
+				Narrative("分享转存完成后构建媒体流水线失败，已阻止跳过整理直接入库").
+				Group("路径", hexlog.Mono("转存目录", savePath)).
+				Error(pErr).
+				Emit(store)
+			return outcome, fmt.Errorf("构建媒体整理流水线失败: %w", pErr)
+		}
+		if cErr := store.CreateMediaPipelineJob(pipeJob); cErr != nil {
+			hexlog.New("error", "subscription", "sub.share_pipeline_save_failed").
+				Narrative("分享转存完成后保存媒体流水线失败").
+				Group("路径", hexlog.Mono("转存目录", savePath)).
+				Error(cErr).
+				Emit(store)
+			return outcome, fmt.Errorf("保存媒体整理流水线失败: %w", cErr)
+		}
+		outcome.PipelineJobID = pipeJob.ID
+		var snapID uint
+		if autoOrganize {
+			snapID = recordPendingShareTransferTopLevel(taskIndex, savePath, shareCode, receiveCode, pipeJob.ID, topLevel)
+		}
+		if mErr := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); mErr != nil {
+			hexlog.New("error", "subscription", "sub.share_pipeline_ready_failed").
+				Narrative("分享转存后更新媒体流水线 #%d 状态失败", pipeJob.ID).
+				Error(mErr).
+				Emit(store)
+			return outcome, mErr
+		}
+		if (autoOrganize && snapID > 0) || autoSTRM {
+			enqueuePostShareTransferFlow(postShareTransferJob{
+				PipelineJobID:    pipeJob.ID,
+				TaskIndex:        taskIndex,
+				Task:             task,
+				StrmTasks:        strmTasks,
+				AutoOrganize:     autoOrganize && snapID > 0,
+				AutoGenerateStrm: autoSTRM,
+				TMDBID:           req.PipelineHint.TMDBID,
+				MediaType:        req.PipelineHint.MediaType,
+				SeasonNumber:     seasonNum,
+				SnapshotID:       snapID,
+			})
 		}
 	}
 	return outcome, nil
@@ -627,76 +697,312 @@ func (b *serverDeliveryBackend) resolvePlaybackStrmTasks(task gcfg.OrganizerTask
 	return matchingStrmTaskIndexes(b.cfg, task)
 }
 
+func (b *serverDeliveryBackend) resolveCloudOfflineTarget(storageID, reqSavePath string, hint subscription.MediaPipelineHint) (int, gcfg.OrganizerTask, string) {
+	savePath := strings.TrimSpace(reqSavePath)
+	taskIndex := -1
+	var task gcfg.OrganizerTask
+	if b.cfg == nil {
+		return taskIndex, task, savePath
+	}
+	if hint.OrganizerTaskIndex != nil && *hint.OrganizerTaskIndex >= 0 && *hint.OrganizerTaskIndex < len(b.cfg.Organizer.Tasks) {
+		taskIndex = *hint.OrganizerTaskIndex
+		task = b.cfg.Organizer.Tasks[taskIndex]
+		if savePath == "" {
+			savePath = strings.TrimSpace(task.SourcePath)
+		}
+	}
+	if savePath == "" {
+		savePath = strings.TrimSpace(b.cfg.Organizer.ShareTransfer.SavePath)
+	}
+	if taskIndex < 0 && savePath != "" {
+		_, driverName, _ := b.resolveStorageDriver(storageID)
+		if idx, matched, findErr := findOrganizerTaskBySourcePathForDriver(b.cfg, savePath, driverName); findErr == nil {
+			taskIndex = idx
+			task = matched
+		}
+	}
+	return taskIndex, task, savePath
+}
+
 func (b *serverDeliveryBackend) SubmitCloudOffline(ctx context.Context, req subscription.CloudOfflineRequest) (string, error) {
 	drv, _, err := b.resolveStorageDriver(req.StorageID)
 	if err != nil {
 		return "", err
 	}
 	dirID := "0"
-	savePath := strings.TrimSpace(req.SavePath)
-	if savePath == "" && b.cfg != nil {
-		savePath = strings.TrimSpace(b.cfg.Organizer.ShareTransfer.SavePath)
-	}
+	_, _, savePath := b.resolveCloudOfflineTarget(req.StorageID, req.SavePath, req.PipelineHint)
 	if savePath != "" && savePath != "/" {
-		statter, ok := drv.(interface {
+		if vfsDrv, ok := drv.(vfs.Driver); ok {
+			entry, statErr := ensureRemoteDirPath(ctx, vfsDrv, savePath)
+			if statErr != nil || entry == nil || strings.TrimSpace(entry.ID) == "" {
+				return "", fmt.Errorf("创建或解析离线保存目录 %s 失败: %w", savePath, statErr)
+			}
+			dirID = entry.ID
+		} else if statter, ok := drv.(interface {
 			StatByPath(ctx context.Context, cleanPath string) (*vfs.Entry, error)
-		})
-		if !ok {
+		}); ok {
+			entry, statErr := statter.StatByPath(ctx, savePath)
+			if statErr != nil || entry == nil || strings.TrimSpace(entry.ID) == "" {
+				return "", fmt.Errorf("解析离线保存目录 %s 失败: %w", savePath, statErr)
+			}
+			dirID = entry.ID
+		} else {
 			return "", fmt.Errorf("存储驱动不支持查询离线保存目录: %s", savePath)
 		}
-		entry, statErr := statter.StatByPath(ctx, savePath)
-		if statErr != nil || entry == nil || strings.TrimSpace(entry.ID) == "" {
-			return "", fmt.Errorf("解析离线保存目录 %s 失败: %w", savePath, statErr)
-		}
-		dirID = entry.ID
 	}
-	_, err = drv.ExecuteAction(ctx, "offline_add", map[string]any{
-		"urls":   []string{req.URL},
-		"dir_id": dirID,
-	})
+	prov := b.StorageProvider(req.StorageID)
+	var resp *vfsplugin.ActionResponse
+	switch prov {
+	case "123pan":
+		resp, err = drv.ExecuteAction(ctx, "offline_download", map[string]any{
+			"url":    req.URL,
+			"dir_id": dirID,
+		})
+	case "guangyapan":
+		params := map[string]any{"url": req.URL}
+		if dirID != "" && dirID != "0" {
+			params["parent_id"] = dirID
+		}
+		resp, err = drv.ExecuteAction(ctx, "offline_download", params)
+	default:
+		resp, err = drv.ExecuteAction(ctx, "offline_add", map[string]any{
+			"urls":   []string{req.URL},
+			"dir_id": dirID,
+		})
+	}
 	if err != nil {
 		return "", err
+	}
+	if resp != nil {
+		if tid := strings.TrimSpace(resp.TaskID); tid != "" {
+			return tid, nil
+		}
+		if resp.Data != nil {
+			if rawID, ok := resp.Data["task_id"]; ok && fmt.Sprint(rawID) != "" && fmt.Sprint(rawID) != "0" {
+				return strings.TrimSpace(fmt.Sprint(rawID)), nil
+			}
+		}
 	}
 	return fmt.Sprintf("offline-%d", time.Now().UnixNano()), nil
 }
 
-func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID, _, rawURL string) (subscription.CloudOfflineStatus, error) {
+// CompleteCloudOfflinePipeline creates a locked MediaPipelineJob + ShareTransferSnapshot once a
+// cloud offline download finishes, so the landed files are organized with the subscription's TMDB ID.
+func (b *serverDeliveryBackend) CompleteCloudOfflinePipeline(ctx context.Context, req subscription.CloudOfflineCompleteRequest) (uint, error) {
+	if b.cfg == nil || store == nil {
+		return 0, nil
+	}
+	taskIndex, task, savePath := b.resolveCloudOfflineTarget(req.StorageID, req.SavePath, req.PipelineHint)
+	if taskIndex < 0 || !task.Enabled {
+		return 0, nil
+	}
+	itemName := strings.TrimSpace(req.ItemName)
+	if itemName == "" {
+		return 0, fmt.Errorf("云端离线完成但驱动未返回落地文件名，无法安全构建锁定快照")
+	}
+	_, driverName, _ := b.resolveStorageDriver(req.StorageID)
+	strmTasks := req.PipelineHint.StrmTaskIndexes
+	if len(strmTasks) == 0 {
+		strmTasks = b.resolvePlaybackStrmTasks(task, req.PipelineHint.PlaybackStorageID, driverName)
+	}
+	autoOrganize := b.cfg.Organizer.ShareTransfer.AutoOrganize
+	autoSTRM := (b.cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0) && autoOrganize
+	if !autoOrganize && !autoSTRM {
+		return 0, nil
+	}
+	origin := strings.TrimSpace(req.PipelineHint.Origin)
+	if origin == "" {
+		origin = "subscription"
+	}
+	seasonNum := req.PipelineHint.SeasonNumber
+	if strings.EqualFold(strings.TrimSpace(req.PipelineHint.MediaType), "movie") {
+		seasonNum = nil
+	}
+	pipeReq := shareTransferRequest{
+		SavePath:          savePath,
+		SubscriptionID:    req.PipelineHint.SubscriptionID,
+		TMDBID:            req.PipelineHint.TMDBID,
+		MediaType:         req.PipelineHint.MediaType,
+		CanonicalTitle:    req.PipelineHint.CanonicalTitle,
+		OriginalTitle:     req.PipelineHint.OriginalTitle,
+		Year:              req.PipelineHint.Year,
+		SeasonNumber:      seasonNum,
+		Origin:            origin,
+		OverwriteExisting: req.PipelineHint.OverwriteExisting,
+	}
+	pipeJob, err := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, autoOrganize, autoSTRM)
+	if err != nil {
+		return 0, err
+	}
+	if err := store.CreateMediaPipelineJob(pipeJob); err != nil {
+		return 0, err
+	}
+	shareCode := "offline"
+	if tid := strings.TrimSpace(req.TaskID); tid != "" {
+		shareCode = "offline:" + tid
+	}
+	var snapID uint
+	if autoOrganize {
+		snapID = recordPendingShareTransferTopLevel(taskIndex, savePath, shareCode, "", pipeJob.ID, []string{itemName})
+	}
+	if err := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); err != nil {
+		return pipeJob.ID, err
+	}
+	if (autoOrganize && snapID > 0) || autoSTRM {
+		enqueuePostShareTransferFlow(postShareTransferJob{
+			PipelineJobID:    pipeJob.ID,
+			TaskIndex:        taskIndex,
+			Task:             task,
+			StrmTasks:        strmTasks,
+			AutoOrganize:     autoOrganize && snapID > 0,
+			AutoGenerateStrm: autoSTRM,
+			TMDBID:           req.PipelineHint.TMDBID,
+			MediaType:        req.PipelineHint.MediaType,
+			SeasonNumber:     seasonNum,
+			SnapshotID:       snapID,
+		})
+	}
+	return pipeJob.ID, nil
+}
+
+func extractMagnetInfoHash(rawURL string) string {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	idx := strings.Index(lower, "xt=urn:btih:")
+	if idx < 0 {
+		return ""
+	}
+	rest := lower[idx+len("xt=urn:btih:"):]
+	if amp := strings.IndexByte(rest, '&'); amp >= 0 {
+		rest = rest[:amp]
+	}
+	return strings.TrimSpace(rest)
+}
+
+func (b *serverDeliveryBackend) CheckCloudOffline(ctx context.Context, storageID, taskID, rawURL string) (subscription.CloudOfflineStatus, error) {
 	drv, _, err := b.resolveStorageDriver(storageID)
 	if err != nil {
 		return subscription.CloudOfflineStatus{}, err
 	}
-	resp, err := drv.ExecuteAction(ctx, "offline_list", map[string]any{"page": 1})
-	if err != nil {
-		return subscription.CloudOfflineStatus{}, err
-	}
-	if resp.Data["tasks"] == nil {
+	prov := b.StorageProvider(storageID)
+	switch prov {
+	case "123pan":
+		resp, err := drv.ExecuteAction(ctx, "offline_status", map[string]any{"task_id": strings.TrimSpace(taskID)})
+		if err != nil {
+			return subscription.CloudOfflineStatus{}, err
+		}
+		var stCode int
+		var pct float64
+		if resp != nil && resp.Data != nil {
+			if v, ok := resp.Data["status"]; ok {
+				fmt.Sscan(fmt.Sprint(v), &stCode)
+			}
+			if v, ok := resp.Data["progress_pct"]; ok {
+				fmt.Sscan(fmt.Sprint(v), &pct)
+			}
+		}
+		switch stCode {
+		case 2:
+			return subscription.CloudOfflineStatus{State: "completed", Percent: 100, Message: strings.TrimSpace(resp.Message)}, nil
+		case -1, 1:
+			return subscription.CloudOfflineStatus{State: "failed", Percent: pct, Message: firstNonEmpty(strings.TrimSpace(resp.Message), "123网盘离线失败")}, nil
+		default:
+			return subscription.CloudOfflineStatus{State: "running", Percent: pct, Message: strings.TrimSpace(resp.Message)}, nil
+		}
+
+	case "guangyapan":
+		params := map[string]any{"limit": "20"}
+		if tid := strings.TrimSpace(taskID); tid != "" && !strings.HasPrefix(tid, "offline-") {
+			params["task_id"] = tid
+		}
+		resp, err := drv.ExecuteAction(ctx, "offline_tasks", params)
+		if err != nil {
+			return subscription.CloudOfflineStatus{}, err
+		}
+		if resp == nil || resp.Data["tasks"] == nil {
+			return subscription.CloudOfflineStatus{State: "pending"}, nil
+		}
+		rawTasks, err := json.Marshal(resp.Data["tasks"])
+		if err != nil {
+			return subscription.CloudOfflineStatus{}, err
+		}
+		var tasks []struct {
+			TaskID   string `json:"task_id"`
+			FileName string `json:"file_name"`
+			Status   int    `json:"status"`
+			ErrMsg   string `json:"err_msg"`
+		}
+		if err := json.Unmarshal(rawTasks, &tasks); err != nil {
+			return subscription.CloudOfflineStatus{}, err
+		}
+		for _, t := range tasks {
+			if taskID != "" && !strings.HasPrefix(taskID, "offline-") && !strings.EqualFold(strings.TrimSpace(t.TaskID), strings.TrimSpace(taskID)) {
+				continue
+			}
+			switch t.Status {
+			case 2, 3, 100:
+				return subscription.CloudOfflineStatus{State: "completed", Percent: 100, Message: strings.TrimSpace(t.FileName)}, nil
+			case -1, 4, 5:
+				return subscription.CloudOfflineStatus{State: "failed", Percent: 0, Message: firstNonEmpty(strings.TrimSpace(t.ErrMsg), "光鸭离线失败")}, nil
+			default:
+				return subscription.CloudOfflineStatus{State: "running", Percent: 0, Message: strings.TrimSpace(t.FileName)}, nil
+			}
+		}
 		return subscription.CloudOfflineStatus{State: "pending"}, nil
 	}
-	rawTasks, err := json.Marshal(resp.Data["tasks"])
-	if err != nil {
-		return subscription.CloudOfflineStatus{}, fmt.Errorf("序列化云端离线任务列表失败: %w", err)
-	}
-	var tasks []struct {
-		URL     string  `json:"url"`
-		Status  int     `json:"status"`
-		Percent float64 `json:"percentDone"`
-		Name    string  `json:"name"`
-	}
-	if err := json.Unmarshal(rawTasks, &tasks); err != nil {
-		return subscription.CloudOfflineStatus{}, fmt.Errorf("解析云端离线任务列表失败: %w", err)
-	}
+
+	// Default 115 offline_list polling across up to 5 pages so queues > 1 page are never missed.
 	needle := strings.ToLower(strings.TrimSpace(rawURL))
-	for _, t := range tasks {
-		if needle != "" && strings.ToLower(strings.TrimSpace(t.URL)) != needle {
-			continue
+	needleHash := extractMagnetInfoHash(rawURL)
+	cleanTaskID := strings.TrimSpace(taskID)
+	for page := 1; page <= 5; page++ {
+		resp, err := drv.ExecuteAction(ctx, "offline_list", map[string]any{"page": page})
+		if err != nil {
+			return subscription.CloudOfflineStatus{}, err
 		}
-		switch t.Status {
-		case 2:
-			return subscription.CloudOfflineStatus{State: "completed", Percent: 100, Message: t.Name}, nil
-		case -1:
-			return subscription.CloudOfflineStatus{State: "failed", Percent: t.Percent, Message: "云端离线失败"}, nil
-		default:
-			return subscription.CloudOfflineStatus{State: "running", Percent: t.Percent, Message: t.Name}, nil
+		if resp == nil || resp.Data["tasks"] == nil {
+			break
+		}
+		rawTasks, err := json.Marshal(resp.Data["tasks"])
+		if err != nil {
+			return subscription.CloudOfflineStatus{}, fmt.Errorf("序列化云端离线任务列表失败: %w", err)
+		}
+		var tasks []struct {
+			InfoHash string  `json:"info_hash"`
+			URL      string  `json:"url"`
+			Status   int     `json:"status"`
+			Percent  float64 `json:"percentDone"`
+			Name     string  `json:"name"`
+		}
+		if err := json.Unmarshal(rawTasks, &tasks); err != nil {
+			return subscription.CloudOfflineStatus{}, fmt.Errorf("解析云端离线任务列表失败: %w", err)
+		}
+		if len(tasks) == 0 {
+			break
+		}
+		for _, t := range tasks {
+			tURL := strings.ToLower(strings.TrimSpace(t.URL))
+			matched := false
+			if cleanTaskID != "" && !strings.HasPrefix(cleanTaskID, "offline-") && strings.EqualFold(strings.TrimSpace(t.InfoHash), cleanTaskID) {
+				matched = true
+			} else if needle == "" || tURL == needle {
+				matched = true
+			} else if needleHash != "" && (strings.EqualFold(strings.TrimSpace(t.InfoHash), needleHash) || extractMagnetInfoHash(t.URL) == needleHash) {
+				matched = true
+			}
+			if !matched {
+				continue
+			}
+			switch t.Status {
+			case 2:
+				return subscription.CloudOfflineStatus{State: "completed", Percent: 100, Message: t.Name}, nil
+			case -1:
+				return subscription.CloudOfflineStatus{State: "failed", Percent: t.Percent, Message: "云端离线失败"}, nil
+			default:
+				return subscription.CloudOfflineStatus{State: "running", Percent: t.Percent, Message: t.Name}, nil
+			}
+		}
+		if len(tasks) < 20 {
+			break
 		}
 	}
 	return subscription.CloudOfflineStatus{State: "pending"}, nil
@@ -725,7 +1031,8 @@ func (b *serverDeliveryBackend) resolveCloudOrganizerTaskForUpload(req subscript
 		remoteDir = strings.TrimSpace(b.cfg.Organizer.ShareTransfer.SavePath)
 	}
 	if taskIndex < 0 && remoteDir != "" {
-		if idx, matched, findErr := findOrganizerTaskBySourcePath(b.cfg, remoteDir); findErr == nil {
+		_, driverName, _ := b.resolveStorageDriver(req.StorageID)
+		if idx, matched, findErr := findOrganizerTaskBySourcePathForDriver(b.cfg, remoteDir, driverName); findErr == nil {
 			taskIndex = idx
 			task = matched
 		}
@@ -818,8 +1125,17 @@ func uploadLocalFileToCloudDir(ctx context.Context, drv actionStorageDriver, sto
 			}
 			return nil
 		}
-		errLower := strings.ToLower(actErr.Error())
-		if !strings.Contains(errLower, "unsupported") && !strings.Contains(errLower, "unknown action") && !strings.Contains(errLower, "not implemented") {
+		var pluginErr *vfsplugin.PluginError
+		isUnsupported := errors.As(actErr, &pluginErr) && pluginErr.Code == vfsplugin.ErrCodeUnsupported
+		if !isUnsupported {
+			errLower := strings.ToLower(actErr.Error())
+			isUnsupported = strings.Contains(errLower, "unsupported") ||
+				strings.Contains(errLower, "not supported") ||
+				strings.Contains(errLower, "unknown action") ||
+				strings.Contains(errLower, "not implemented") ||
+				strings.Contains(actErr.Error(), "不支持")
+		}
+		if !isUnsupported {
 			return fmt.Errorf("云盘本地上传失败(%s): %w", fileName, actErr)
 		}
 	}
@@ -879,17 +1195,48 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 
 	uploaded := 0
 	var topLevel []string
+	topLevelSeen := make(map[string]bool)
+	subDirRefCache := map[string]string{"": targetDirRef}
+	stageRoot := filepath.Clean(strings.TrimSpace(req.LocalStageDir))
+	vfsDrv, hasVFS := drv.(vfs.Driver)
 	for _, localFile := range req.Files {
 		info, statErr := os.Stat(localFile)
 		if statErr != nil || info.IsDir() {
 			continue
 		}
 		fileName := filepath.Base(localFile)
-		if upErr := uploadLocalFileToCloudDir(ctx, drv, req.StorageID, targetDirRef, localFile, fileName, info.Size()); upErr != nil {
+		destRef := targetDirRef
+		topEntry := fileName
+		if stageRoot != "" && stageRoot != "." {
+			if rel, relErr := filepath.Rel(stageRoot, localFile); relErr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+				relSlash := filepath.ToSlash(rel)
+				if slashIdx := strings.IndexByte(relSlash, '/'); slashIdx > 0 {
+					topEntry = relSlash[:slashIdx]
+					relDir := filepath.ToSlash(filepath.Dir(rel))
+					if cachedRef, ok := subDirRefCache[relDir]; ok {
+						destRef = cachedRef
+					} else if hasVFS {
+						subRemote := strings.TrimRight(remoteDir, "/") + "/" + strings.TrimLeft(relDir, "/")
+						if subEntry, mkErr := ensureRemoteDirPath(ctx, vfsDrv, subRemote); mkErr == nil && subEntry != nil {
+							if subEntry.ID != "" {
+								destRef = subEntry.ID
+							} else if subEntry.Path != "" {
+								destRef = subEntry.Path
+							}
+							subDirRefCache[relDir] = destRef
+						}
+					}
+				}
+			}
+		}
+		if upErr := uploadLocalFileToCloudDir(ctx, drv, req.StorageID, destRef, localFile, fileName, info.Size()); upErr != nil {
 			return nil, upErr
 		}
 		uploaded++
-		topLevel = append(topLevel, fileName)
+		if topEntry != "" && !topLevelSeen[topEntry] {
+			topLevelSeen[topEntry] = true
+			topLevel = append(topLevel, topEntry)
+		}
 	}
 	if uploaded == 0 {
 		return nil, fmt.Errorf("未上传任何暂存媒体文件")
@@ -907,35 +1254,45 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 			strmTasks = b.resolvePlaybackStrmTasks(task, req.PipelineHint.PlaybackStorageID, driverName)
 		}
 		autoOrganize := b.cfg.Organizer.ShareTransfer.AutoOrganize
-		autoSTRM := b.cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0
+		autoSTRM := (b.cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0) && autoOrganize
+		origin := firstNonEmpty(strings.TrimSpace(req.PipelineHint.Origin), "subscription_pt")
+		seasonNum := req.PipelineHint.SeasonNumber
+		if strings.EqualFold(strings.TrimSpace(req.PipelineHint.MediaType), "movie") {
+			seasonNum = nil
+		}
 		pipeReq := shareTransferRequest{
-			SavePath:       remoteDir,
-			TMDBID:         req.PipelineHint.TMDBID,
-			MediaType:      req.PipelineHint.MediaType,
-			CanonicalTitle: req.PipelineHint.CanonicalTitle,
-			OriginalTitle:  req.PipelineHint.OriginalTitle,
-			Year:           req.PipelineHint.Year,
-			SeasonNumber:   req.PipelineHint.SeasonNumber,
-			Origin:         "subscription_pt",
+			SavePath:          remoteDir,
+			SubscriptionID:    req.PipelineHint.SubscriptionID,
+			TMDBID:            req.PipelineHint.TMDBID,
+			MediaType:         req.PipelineHint.MediaType,
+			CanonicalTitle:    req.PipelineHint.CanonicalTitle,
+			OriginalTitle:     req.PipelineHint.OriginalTitle,
+			Year:              req.PipelineHint.Year,
+			SeasonNumber:      seasonNum,
+			Origin:            origin,
+			OverwriteExisting: req.PipelineHint.OverwriteExisting,
 		}
 		pipeJob, pErr := buildMediaPipelineJob(pipeReq, taskIndex, strmTasks, autoOrganize, autoSTRM)
 		if pErr != nil {
-			hexlog.New("warn", "subscription", "sub.pt_pipeline_build_failed").
+			hexlog.New("error", "subscription", "sub.pt_pipeline_build_failed").
 				Narrative("PT 暂存上传完成后未能构建整理流水线").
 				Group("路径", hexlog.Mono("远程目录", remoteDir)).
 				Error(pErr).
 				Emit(store)
 		} else if cErr := store.CreateMediaPipelineJob(pipeJob); cErr != nil {
-			hexlog.New("warn", "subscription", "sub.pt_pipeline_save_failed").
+			hexlog.New("error", "subscription", "sub.pt_pipeline_save_failed").
 				Narrative("PT 暂存上传完成后未能保存整理流水线").
 				Group("路径", hexlog.Mono("远程目录", remoteDir)).
 				Error(cErr).
 				Emit(store)
 		} else {
 			outcome.PipelineJobID = pipeJob.ID
-			snapID := recordPendingShareTransferTopLevel(taskIndex, remoteDir, "pt-upload", "", pipeJob.ID, topLevel)
+			var snapID uint
+			if autoOrganize {
+				snapID = recordPendingShareTransferTopLevel(taskIndex, remoteDir, "pt-upload", "", pipeJob.ID, topLevel)
+			}
 			if mErr := markMediaPipelineTransferred(pipeJob.ID, snapID, autoOrganize, autoSTRM); mErr != nil {
-				hexlog.New("warn", "subscription", "sub.pt_pipeline_ready_failed").
+				hexlog.New("error", "subscription", "sub.pt_pipeline_ready_failed").
 					Narrative("PT 暂存上传后更新流水线 #%d 状态失败", pipeJob.ID).
 					Group("流水线", hexlog.Mono("流水线 ID", fmt.Sprintf("#%d", pipeJob.ID))).
 					Error(mErr).
@@ -950,7 +1307,7 @@ func (b *serverDeliveryBackend) UploadStagedDir(ctx context.Context, req subscri
 					AutoGenerateStrm: autoSTRM,
 					TMDBID:           req.PipelineHint.TMDBID,
 					MediaType:        req.PipelineHint.MediaType,
-					SeasonNumber:     req.PipelineHint.SeasonNumber,
+					SeasonNumber:     seasonNum,
 					SnapshotID:       snapID,
 				})
 			}
@@ -1037,15 +1394,22 @@ func (b *serverDeliveryBackend) uploadStagedDirDirectly(
 			strmTasks = b.resolvePlaybackStrmTasks(task, req.PipelineHint.PlaybackStorageID, driverName)
 		}
 		autoSTRM := b.cfg.Organizer.ShareTransfer.AutoGenerateStrm || len(strmTasks) > 0
+		origin := firstNonEmpty(strings.TrimSpace(req.PipelineHint.Origin), "subscription_pt")
+		seasonNum := req.PipelineHint.SeasonNumber
+		if strings.EqualFold(strings.TrimSpace(req.PipelineHint.MediaType), "movie") {
+			seasonNum = nil
+		}
 		pipeReq := shareTransferRequest{
-			SavePath:       firstRemoteDir,
-			TMDBID:         req.PipelineHint.TMDBID,
-			MediaType:      req.PipelineHint.MediaType,
-			CanonicalTitle: req.PipelineHint.CanonicalTitle,
-			OriginalTitle:  req.PipelineHint.OriginalTitle,
-			Year:           req.PipelineHint.Year,
-			SeasonNumber:   req.PipelineHint.SeasonNumber,
-			Origin:         "subscription_pt",
+			SavePath:          firstRemoteDir,
+			SubscriptionID:    req.PipelineHint.SubscriptionID,
+			TMDBID:            req.PipelineHint.TMDBID,
+			MediaType:         req.PipelineHint.MediaType,
+			CanonicalTitle:    req.PipelineHint.CanonicalTitle,
+			OriginalTitle:     req.PipelineHint.OriginalTitle,
+			Year:              req.PipelineHint.Year,
+			SeasonNumber:      seasonNum,
+			Origin:            origin,
+			OverwriteExisting: req.PipelineHint.OverwriteExisting,
 		}
 		// Keep AutoOrganize=true on the job metadata so runPostShareTransferFlow loads our
 		// pre-recorded OrganizerRecords for incremental STRM generation, while advancing the
@@ -1140,9 +1504,10 @@ func (b *serverDeliveryBackend) CheckMediaPipelineJob(_ context.Context, jobID u
 		return subscription.PipelineJobState{}, err
 	}
 	st := subscription.PipelineJobState{
-		Status:       job.Status,
-		Stage:        job.Stage,
-		ErrorMessage: job.ErrorMessage,
+		Status:        job.Status,
+		Stage:         job.Stage,
+		ErrorMessage:  job.ErrorMessage,
+		UsedOrganizer: job.AutoOrganize,
 	}
 	if records, rErr := store.ListSuccessfulOrganizerRecordsByPipeline(jobID); rErr == nil {
 		for _, rec := range records {
@@ -1200,6 +1565,7 @@ func (b *serverDeliveryBackend) EnqueueUpgradeDeletion(ctx context.Context, req 
 		}
 	}
 
+	localStrmPaths := strings.Join(resolveLocalStrmPathsForRemotePath(b.cfg, driverName, remotePath), "|")
 	item, err := enqueuePendingRemoteDeletion(
 		ctx,
 		b.cfg,
@@ -1207,7 +1573,7 @@ func (b *serverDeliveryBackend) EnqueueUpgradeDeletion(ctx context.Context, req 
 		driverName,
 		fileID,
 		remotePath,
-		"",
+		localStrmPaths,
 		sizeBytes,
 		strings.TrimSpace(req.Reason),
 	)
@@ -1220,6 +1586,59 @@ func (b *serverDeliveryBackend) EnqueueUpgradeDeletion(ctx context.Context, req 
 		Group("回收", hexlog.Mono("记录 ID", fmt.Sprintf("#%d", item.ID)), hexlog.Mono("路径", remotePath), hexlog.F("原因", reason)).
 		Emit(store)
 	return item.ID, nil
+}
+
+// CancelSubscriptionInflight cancels active MediaPipelineJobs, releases their snapshots,
+// and removes Hexgate-owned in-flight PT downloader tasks when a subscription is deleted.
+func (b *serverDeliveryBackend) CancelSubscriptionInflight(ctx context.Context, subscriptionID uint) {
+	if store == nil || subscriptionID == 0 {
+		return
+	}
+	if jobs, err := store.ListActiveMediaPipelineJobsBySubscription(subscriptionID); err == nil {
+		for _, job := range jobs {
+			_ = store.UpdateMediaPipelineJob(job.ID, map[string]any{
+				"status":        database.MediaPipelineStatusCancelled,
+				"error_code":    "SUBSCRIPTION_DELETED",
+				"error_message": "所属订阅已被删除，已取消在途媒体流水线",
+			})
+			_ = store.FailShareTransferSnapshotsByPipelineJob(job.ID)
+		}
+	}
+	// Also release any active snapshots bound via wanted items whose pipeline job had SubscriptionID=0 (legacy).
+	if store.DB != nil {
+		var wanted []database.SubscriptionWantedItem
+		if err := store.DB.Where("subscription_id = ? AND pipeline_job_id IS NOT NULL AND pipeline_job_id > 0", subscriptionID).Find(&wanted).Error; err == nil {
+			for _, w := range wanted {
+				if w.PipelineJobID != nil && *w.PipelineJobID > 0 {
+					_ = store.UpdateMediaPipelineJob(*w.PipelineJobID, map[string]any{
+						"status":        database.MediaPipelineStatusCancelled,
+						"error_code":    "SUBSCRIPTION_DELETED",
+						"error_message": "所属订阅已被删除，已取消在途媒体流水线",
+					})
+					_ = store.FailShareTransferSnapshotsByPipelineJob(*w.PipelineJobID)
+				}
+			}
+		}
+		var attempts []database.SubscriptionAttempt
+		if err := store.DB.Where("subscription_id = ? AND method = ? AND owned_by_hexgate = ? AND info_hash != '' AND status IN ?",
+			subscriptionID, "pt_upload", true,
+			[]string{database.AttemptStatusSubmitting, database.AttemptStatusActive, database.AttemptStatusTrial, database.AttemptStatusReplacementPending}).
+			Find(&attempts).Error; err == nil && len(attempts) > 0 {
+			dlBackend := &serverDownloaderCatalog{cfg: b.cfg}
+			for _, att := range attempts {
+				if strings.TrimSpace(att.DownloaderID) != "" && strings.TrimSpace(att.InfoHash) != "" {
+					_, _ = dlBackend.DeleteTasks(ctx, att.DownloaderID, vfsplugin.DownloaderDeleteRequest{
+						Hashes:      []string{att.InfoHash},
+						DeleteFiles: true,
+					})
+				}
+			}
+		}
+	}
+}
+
+func (b *serverDeliveryBackend) MovieInEmbyLibrary(ctx context.Context, tmdbID int) (bool, error) {
+	return movieInEmbyLibrary(ctx, tmdbID)
 }
 
 func ensureRemoteDirPath(ctx context.Context, drv vfs.Driver, cleanPath string) (*vfs.Entry, error) {
@@ -1327,18 +1746,28 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			cfg, err := gcfg.Load(configPath)
-			if err != nil || !cfg.Subscription.EffectiveSchedulerEnabled() || store == nil {
+			if err != nil || store == nil {
+				continue
+			}
+			svc, err := newSubscriptionServiceForRequest()
+			if err != nil {
+				continue
+			}
+			// Even when the background subscription scheduler is disabled, still finalize
+			// already in-flight organizing pipeline units so they never stay stuck forever.
+			if !cfg.Subscription.EffectiveSchedulerEnabled() {
+				if subscriptionTickMu.TryLock() {
+					func() {
+						defer subscriptionTickMu.Unlock()
+						_, _ = svc.PollOrganizingWanted(ctx)
+					}()
+				}
 				continue
 			}
 			now := time.Now()
 			feedEvery := time.Duration(cfg.Subscription.EffectiveFeedPollIntervalMinutes()) * time.Minute
 			shareEvery := time.Duration(maxInt(cfg.Subscription.ShareWatchIntervalMinutes, 10)) * time.Minute
 			searchEvery := time.Duration(maxInt(cfg.Subscription.ActiveSearchIntervalMin, 5)) * time.Minute
-
-			svc, err := newSubscriptionServiceForRequest()
-			if err != nil {
-				continue
-			}
 
 			if !subscriptionTickMu.TryLock() {
 				continue
@@ -1348,9 +1777,14 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 				_ = svc.RecoverStuckDeliveries(ctx)
 				if now.Sub(lastOfflineChk) >= 2*time.Minute {
 					lastOfflineChk = now
-					_, _, _ = svc.PollCloudOfflineAttempts(ctx)
+					if _, timedOut, _ := svc.PollCloudOfflineAttempts(ctx); timedOut > 0 {
+						hexlog.New("error", "subscription", "sub.cloud_offline_failed").
+							Narrative("有 %d 个订阅云端离线任务失败或超时，已拉黑并释放工单回退后续通道", timedOut).
+							Metric("失败/超时", fmt.Sprintf("%d 项", timedOut), "bad").
+							Emit(store)
+					}
 				}
-				if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil && (orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 || orgRep.Reverted > 0) {
+				if orgRep, oErr := svc.PollOrganizingWanted(ctx); oErr == nil && orgRep != nil {
 					if orgRep.Fulfilled > 0 || orgRep.UpgradesRecycled > 0 {
 						hexlog.New("success", "subscription", "sub.verify_done").
 							Narrative("订阅入库验证完成：新满足 %d 个订阅单元，并将 %d 个洗版旧文件转入延迟回收站", orgRep.Fulfilled, orgRep.UpgradesRecycled).
@@ -1359,9 +1793,13 @@ func (w *subscriptionWorker) loop(ctx context.Context) {
 							Emit(store)
 					}
 					if orgRep.Reverted > 0 {
-						hexlog.New("warn", "subscription", "sub.upgrade_reverted").
-							Narrative("检测到 %d 个订阅单元洗版失败，已自动回退并无损保留原版本", orgRep.Reverted).
-							Metric("回退单元", fmt.Sprintf("%d 个", orgRep.Reverted), "warn").
+						hexlog.New("error", "subscription", "sub.upgrade_reverted").
+							Narrative("检测到 %d 个订阅单元整理/洗版失败，已自动回退并无损保留原版本", orgRep.Reverted).
+							Metric("回退单元", fmt.Sprintf("%d 个", orgRep.Reverted), "bad").
+							Emit(store)
+					} else if len(orgRep.Warnings) > 0 {
+						hexlog.New("error", "subscription", "sub.verify_warning").
+							Narrative("订阅入库/洗版验证出现异常：%s", strings.Join(orgRep.Warnings, "；")).
 							Emit(store)
 					}
 				}
@@ -1520,23 +1958,41 @@ func (b *serverDeliveryBackend) ReceiveHexPool(ctx context.Context, req subscrip
 	if savePath == "" {
 		savePath = b.cfg.HexPool.EffectiveReceiveDir()
 	}
-	res := getHexPoolManager().ReceiveFile(ctx, hexpool.ReceiveItemRequest{
-		SHA1:          req.SHA1,
-		FileName:      req.FileName,
-		FileSize:      req.FileSize,
-		ReceiveDriver: req.StorageID,
-		ReceiveDir:    savePath,
-		MediaType:     req.PipelineHint.MediaType,
-		TMDBID:        req.PipelineHint.TMDBID,
-		TMDBTitle:     req.PipelineHint.CanonicalTitle,
-		TMDBYear:      req.PipelineHint.Year,
-	})
+	rxReq := hexpool.ReceiveItemRequest{
+		SHA1:               req.SHA1,
+		FileName:           req.FileName,
+		FileSize:           req.FileSize,
+		ReceiveDriver:      req.StorageID,
+		ReceiveDir:         savePath,
+		SubscriptionID:     req.PipelineHint.SubscriptionID,
+		MediaType:          req.PipelineHint.MediaType,
+		TMDBID:             req.PipelineHint.TMDBID,
+		TMDBTitle:          req.PipelineHint.CanonicalTitle,
+		OriginalTitle:      req.PipelineHint.OriginalTitle,
+		TMDBYear:           req.PipelineHint.Year,
+		Origin:             req.PipelineHint.Origin,
+		OrganizerTaskIndex: req.PipelineHint.OrganizerTaskIndex,
+		StrmTaskIndexes:    req.PipelineHint.StrmTaskIndexes,
+		PlaybackStorageID:  req.PipelineHint.PlaybackStorageID,
+		OverwriteExisting:  req.PipelineHint.OverwriteExisting,
+		SkipAutoPipeline:   true,
+	}
+	if req.PipelineHint.SeasonNumber != nil && *req.PipelineHint.SeasonNumber > 0 {
+		rxReq.Season = *req.PipelineHint.SeasonNumber
+	}
+	res := getHexPoolManager().ReceiveFile(ctx, rxReq)
 	if !res.OK {
 		return nil, fmt.Errorf("hexpool receive failed (%s): %s", res.ErrorCode, res.ErrorMessage)
 	}
-	return &subscription.ShareTransferOutcome{
+	outcome := &subscription.ShareTransferOutcome{
 		SavePath:        res.RemoteDir,
 		AlreadyReceived: res.Existed,
 		RemotePath:      strings.TrimRight(res.RemoteDir, "/") + "/" + res.FileName,
-	}, nil
+	}
+	if b.cfg.Organizer.ShareTransfer.AutoOrganize || b.cfg.HexPool.AutoPipeline {
+		if pipeJobID, ok := enqueueHexPoolPipelineJob(b.cfg, req.StorageID, res.RemoteDir, res.FileName, rxReq); ok && pipeJobID > 0 {
+			outcome.PipelineJobID = pipeJobID
+		}
+	}
+	return outcome, nil
 }

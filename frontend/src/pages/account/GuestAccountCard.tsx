@@ -3,12 +3,13 @@
  * 公共号池开关、达量清理标签与紧凑型 Emby 用户绑定气泡）。
  */
 import { memo, useEffect, useRef, useState } from "react"
-import { Loader2, Plus, QrCode, RefreshCw, Settings, Trash2, X } from "lucide-react"
+import { AlertTriangle, Loader2, Plus, QrCode, RefreshCw, Settings, Trash2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { formatSize, type CookieEntry } from "@/lib/config"
 import type { AccountInfoData } from "@/features/account/types"
 import {
+  detectDuplicateSSOEntConflicts,
   getBoundEmbyUsers,
   getCookieOwner,
   inferCookieAppLabel,
@@ -113,6 +114,7 @@ const GuestAccountCard = memo(function GuestAccountCard({
   const barToneClass = pct >= 88 ? "bg-destructive" : pct >= 72 ? "bg-warning" : "bg-gradient-to-r from-primary to-teal-500"
   const pctToneClass = pct >= 88 ? "text-destructive" : pct >= 72 ? "text-warning" : "text-teal-600 dark:text-teal-400"
   const expireStr = info ? formatVipExpire(info.expire) : null
+  const ssoentConflicts = detectDuplicateSSOEntConflicts(group.slots.map(s => s.entry))
 
   const commitName = () => {
     const cleaned = draftName.trim()
@@ -192,12 +194,12 @@ const GuestAccountCard = memo(function GuestAccountCard({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-0.5">
           {anyCookie && (
             <Button
               variant="ghost"
               size="icon-sm"
-              className="h-6 w-6"
+              className="h-7 w-7 sm:h-6 sm:w-6"
               disabled={loading}
               title="刷新容量信息"
               onClick={() => onRefreshInfo(activeSlots[0]?.index ?? group.primaryIndex)}
@@ -208,7 +210,7 @@ const GuestAccountCard = memo(function GuestAccountCard({
           <Button
             variant="ghost"
             size="icon-sm"
-            className="h-6 w-6"
+            className="h-7 w-7 sm:h-6 sm:w-6"
             title="管理多端 Cookie 与清理策略"
             onClick={() => onOpenCredentials(group.primaryIndex, group.primaryIndex)}
           >
@@ -217,7 +219,7 @@ const GuestAccountCard = memo(function GuestAccountCard({
           <Button
             variant="ghost"
             size="icon-sm"
-            className="h-6 w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+            className="h-7 w-7 sm:h-6 sm:w-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
             title={totalSlots > 1 ? `删除此小号（含 ${totalSlots} 条 Cookie）` : "删除此小号"}
             onClick={() => onRemoveGroup(group.indices)}
           >
@@ -285,7 +287,16 @@ const GuestAccountCard = memo(function GuestAccountCard({
 
       {/* Row 3: Per-Account Multi-Cookie Pills */}
       {anyCookie && (
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="space-y-1.5">
+          {ssoentConflicts.length > 0 && (
+            <div className="flex items-start gap-1.5 rounded-lg border border-warning/35 bg-warning/10 px-2 py-1 text-[10.5px] text-warning">
+              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+              <span>
+                检测到同终端在线冲突（{ssoentConflicts.map(c => `${c.appLabel}/${c.ssoent}`).join("、")}），可能互相踢下线
+              </span>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-[10.5px] font-semibold text-muted-foreground tabular-nums">
             Cookie {activeSlots.length}/{totalSlots}
           </span>
@@ -331,6 +342,7 @@ const GuestAccountCard = memo(function GuestAccountCard({
               管理
             </button>
           )}
+          </div>
         </div>
       )}
 
@@ -382,7 +394,7 @@ const GuestAccountCard = memo(function GuestAccountCard({
           </button>
 
           {bindMenuOpen && (
-            <div className="absolute right-0 bottom-7 z-30 w-44 rounded-xl border border-border bg-card p-1.5 shadow-xl">
+            <div className="absolute left-0 sm:left-auto sm:right-0 bottom-full mb-1.5 z-30 w-44 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-card p-1.5 shadow-xl">
               {availableEmbyUsers.length > 0 ? (
                 <div className="flex max-h-48 flex-col gap-0.5 overflow-y-auto">
                   {availableEmbyUsers.map(user => {

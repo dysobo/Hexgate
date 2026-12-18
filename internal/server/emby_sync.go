@@ -18,6 +18,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/gin-gonic/gin"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/emby"
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
@@ -258,6 +259,14 @@ func mapPath(path, fromRoot, toRoot string) string {
 		return path
 	}
 	rel, err := filepath.Rel(fromRoot, path)
+	if err != nil {
+		// Handle mixed relative/absolute paths (e.g. "./strm/..." vs "/app/strm").
+		absPath, pErr := filepath.Abs(path)
+		absFrom, fErr := filepath.Abs(fromRoot)
+		if pErr == nil && fErr == nil {
+			rel, err = filepath.Rel(absFrom, absPath)
+		}
+	}
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return path
 	}
@@ -311,6 +320,9 @@ func receiveEmbyEvent(c *gin.Context) {
 	if embyPath == "" {
 		embyPath = c.Query("path")
 	}
+	if eventName == "library.new" || eventName == "library.scan" || eventName == "item.added" {
+		go runEmbyShadowSync("Webhook", false)
+	}
 	if cfg.Emby.DeleteSyncEnabled && embyPath != "" && isEmbyDeleteEvent(eventName) {
 		hexgatePath := embyPathToHexgate(cfg, embyPath)
 		result, err := handleEmbyDeletedPath(c.Request.Context(), cfg, hexgatePath)
@@ -318,6 +330,10 @@ func receiveEmbyEvent(c *gin.Context) {
 			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "data": result})
 			return
 		}
+		if store != nil && store.DB != nil {
+			_ = store.DB.Where("path IN ?", []string{embyPath, hexgatePath}).Delete(&database.EmbyShadowEpisode{}).Error
+		}
+		go reconcileActiveSubscriptionsFromEmby()
 		c.JSON(http.StatusOK, gin.H{"message": "Emby 事件已处理", "data": result, "notified": notified, "event": eventName})
 		return
 	}

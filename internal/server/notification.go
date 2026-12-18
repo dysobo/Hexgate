@@ -1102,6 +1102,8 @@ func notificationEventForSystemLog(category, message string) string {
 		return "organizer"
 	case "upload":
 		return "upload"
+	case "subscription", "resource_subscriber":
+		return "resource_subscriber"
 	case "115", "115open", "user", "profile":
 		return "account"
 	case "emby":
@@ -1132,7 +1134,12 @@ func notificationEventAllowed(allowed []string, event string) bool {
 }
 
 func normalizeNotificationEvent(event string) string {
-	return event
+	switch strings.ToLower(strings.TrimSpace(event)) {
+	case "subscription":
+		return "resource_subscriber"
+	default:
+		return strings.TrimSpace(event)
+	}
 }
 
 func testNotification(c *gin.Context) {

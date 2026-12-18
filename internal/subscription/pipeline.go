@@ -224,15 +224,19 @@ func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplu
 		parsed := matcher.ParseCandidate(matcher.CandidateInput{
 			SourceKind:     kind,
 			Provider:       prov,
+			Category:       it.Category,
 			Title:          it.Title,
 			Subtitle:       it.Subtitle,
 			IMDbID:         it.IMDbID,
 			DoubanID:       it.DoubanID,
 			TMDBID:         it.TMDBID,
+			SeasonHint:     it.Season,
+			EpisodeHint:    it.Episode,
 			SizeBytes:      it.SizeBytes,
 			Seeders:        it.Seeders,
 			DownloadFactor: it.DownloadFactor,
 			HitAndRun:      it.HitAndRun,
+			FilesHint:      it.FilesHint,
 		})
 
 		var pubAt *time.Time
@@ -241,6 +245,11 @@ func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplu
 			pubAt = &t
 		}
 		exp := now.Add(14 * 24 * time.Hour)
+		requiresUnlock := it.RequiresUnlock && strings.TrimSpace(it.DownloadURL) == ""
+		unlockCost := it.UnlockCost
+		if !requiresUnlock || it.Unlocked {
+			unlockCost = 0
+		}
 		cand := &database.ResourceCandidate{
 			Fingerprint:      ComputeCandidateFingerprint(it),
 			SourceInstanceID: strings.TrimSpace(sourceInstanceID),
@@ -264,6 +273,8 @@ func (s *Service) ingestSourceItemsBatch(sourceInstanceID string, items []vfsplu
 			Leechers:         it.Leechers,
 			DownloadFactor:   it.DownloadFactor,
 			HitAndRun:        it.HitAndRun,
+			RequiresUnlock:   requiresUnlock,
+			UnlockCost:       unlockCost,
 			PublishedAt:      pubAt,
 			ObservedAt:       now,
 			ParsedJSON:       mustMarshalJSON(parsed, "{}"),
@@ -692,18 +703,27 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		DryRun:         s.isDryRun(),
 	}
 
-	// Step 1: If L1 pinned_share is present and enabled in delivery order, check it first.
+	// Step 1: For cloud providers whose share links dynamically reflect newly added episodes
+	// (e.g. Quark/Alipan/Baidu, excluding static-snapshot providers like 115), automatically
+	// re-check previously grabbed share links first before searching external sources.
 	deliveryOrder := s.effectiveDeliveryOrder(sub)
-	if sliceContainsFold(deliveryOrder, "pinned_share") && len(unmarshalPinnedShares(sub.PinnedSharesJSON)) > 0 {
-		sw, swErr := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false)
-		if swErr != nil {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("固定分享追更异常: %v", swErr))
-		} else if sw != nil {
-			report.DispatchedUnits += sw.TransferredUnits
-			if sw.TransferredUnits > 0 {
-				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, "pinned_share")
+	if len(unmarshalPinnedShares(sub.PinnedSharesJSON)) > 0 {
+		targetStorageID := s.resolveTargetStorageID(sub)
+		targetProvider := ""
+		if s.delivery != nil && targetStorageID != "" {
+			targetProvider = s.delivery.StorageProvider(targetStorageID)
+		}
+		if providerSupportsMutableShareLink(targetProvider) {
+			sw, swErr := s.watchPinnedSharesForSubscription(ctx, sub, media, seasons, false)
+			if swErr != nil {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("历史分享自动复查异常: %v", swErr))
+			} else if sw != nil {
+				report.DispatchedUnits += sw.TransferredUnits
+				if sw.TransferredUnits > 0 {
+					report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, "cloud_share")
+				}
+				report.Warnings = append(report.Warnings, sw.Warnings...)
 			}
-			report.Warnings = append(report.Warnings, sw.Warnings...)
 		}
 	}
 
@@ -765,22 +785,40 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 	}
 	_ = ptSearchReason
 
-	// Step 3: Evaluate candidates respecting delivery order, querying private HexPool lazily
-	// only when higher-priority public channels (e.g. cloud_share) did not satisfy all gaps.
+	// Step 3: Evaluate candidates respecting explicit source_ids order (when customized)
+	// or default delivery order, querying private HexPool lazily only when higher-priority
+	// sources/channels did not satisfy all gaps.
 	hpRank := deliveryOrderIndex(deliveryOrder, "hexpool_rapid")
 	_, supportsHexPool := s.delivery.(HexPoolDeliveryBackend)
-	hasHexPool := hpRank >= 0 && supportsHexPool
+	hasHexPool := hpRank >= 0 && supportsHexPool && s.hexpoolAllowedForSubscription(sub)
+	_, customHexPoolRank, customSourceOrder := s.subscriptionSourcePriorityMap(sub)
 	preHexPoolOrder := preHexPoolPublicOrder(deliveryOrder, hpRank)
+	usePreHexPoolPhase := false
+	prePhaseOrder := preHexPoolOrder
+	prePhaseAllowPaid := false
+	prePhaseMaxSourceRank := -1
+	if hasHexPool {
+		if customSourceOrder {
+			if customHexPoolRank > 0 {
+				usePreHexPoolPhase = true
+				prePhaseOrder = deliveryOrder
+				prePhaseAllowPaid = true
+				prePhaseMaxSourceRank = customHexPoolRank - 1
+			}
+		} else if len(preHexPoolOrder) > 0 {
+			usePreHexPoolPhase = true
+		}
+	}
 
-	if hasHexPool && len(preHexPoolOrder) > 0 {
-		// Phase 3a: Try higher-priority public channels first without touching HexPool gateway.
+	if usePreHexPoolPhase {
+		// Phase 3a: Try higher-priority sources/channels ahead of HexPool without touching HexPool gateway.
 		candidates, err := s.listCandidatesForMedia(media, seasons, 1000)
 		if err != nil {
 			return report, err
 		}
 		publicMatched := 0
 		if len(pending) > 0 {
-			matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, preHexPoolOrder)
+			matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, prePhaseOrder, prePhaseAllowPaid, prePhaseMaxSourceRank)
 			publicMatched = matched
 			report.MatchedItems += matched
 			report.DispatchedUnits += dispatched
@@ -791,7 +829,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 		}
 		publicUpgradeDispatched := 0
 		if sub.UpgradeEnabled {
-			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, preHexPoolOrder)
+			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, prePhaseOrder, prePhaseAllowPaid, prePhaseMaxSourceRank)
 			publicUpgradeDispatched = upDispatched
 			report.DispatchedUnits += upDispatched
 			for _, m := range upMethods {
@@ -800,7 +838,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			report.Warnings = append(report.Warnings, upWarns...)
 		}
 
-		// Reload pending after public channels; only query HexPool if gaps remain (or upgrade still needed).
+		// Reload pending after pre-HexPool phase; query HexPool only if gaps remain (or upgrade still needed).
 		pending, err = s.pendingWantedItems(sub.ID)
 		if err != nil {
 			return report, err
@@ -814,7 +852,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 				return report, err
 			}
 			if needHexPoolForPending {
-				matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, deliveryOrder)
+				matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, deliveryOrder, true, -1)
 				report.MatchedItems += matched
 				report.DispatchedUnits += dispatched
 				for _, m := range methods {
@@ -823,7 +861,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 				report.Warnings = append(report.Warnings, warns...)
 			}
 			if needHexPoolForUpgrade {
-				upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder)
+				upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1)
 				report.DispatchedUnits += upDispatched
 				for _, m := range upMethods {
 					report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
@@ -832,7 +870,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			}
 		}
 	} else {
-		// Either HexPool is explicitly prioritized ahead of public share channels, or HexPool is disabled.
+		// Either HexPool is explicitly prioritized first, or HexPool is disabled.
 		if hasHexPool && (len(pending) > 0 || (force && sub.UpgradeEnabled)) {
 			s.searchHexPoolIntoPool(ctx, media, report)
 		}
@@ -841,7 +879,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			return report, err
 		}
 		if len(pending) > 0 {
-			matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, deliveryOrder)
+			matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, false, deliveryOrder, true, -1)
 			report.MatchedItems = matched
 			report.DispatchedUnits += dispatched
 			for _, m := range methods {
@@ -850,7 +888,7 @@ func (s *Service) SearchAndDispatchSubscription(ctx context.Context, subscriptio
 			report.Warnings = append(report.Warnings, warns...)
 		}
 		if sub.UpgradeEnabled {
-			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder)
+			upDispatched, upMethods, upWarns := s.evaluateUpgradeCandidatesWithOrder(ctx, sub, media, seasons, candidates, deliveryOrder, true, -1)
 			report.DispatchedUnits += upDispatched
 			for _, m := range upMethods {
 				report.DeliveryMethods = appendUniqueString(report.DeliveryMethods, m)
@@ -1014,12 +1052,29 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 	deliveryOrder := s.effectiveDeliveryOrder(sub)
 	hpRank := deliveryOrderIndex(deliveryOrder, "hexpool_rapid")
 	_, supportsHexPool := s.delivery.(HexPoolDeliveryBackend)
-	hasHexPool := hpRank >= 0 && supportsHexPool
+	hasHexPool := hpRank >= 0 && supportsHexPool && s.hexpoolAllowedForSubscription(sub)
+	_, customHexPoolRank, customSourceOrder := s.subscriptionSourcePriorityMap(sub)
 	preHexPoolOrder := preHexPoolPublicOrder(deliveryOrder, hpRank)
+	usePreHexPoolPhase := false
+	prePhaseOrder := preHexPoolOrder
+	prePhaseAllowPaid := false
+	prePhaseMaxSourceRank := -1
+	if hasHexPool {
+		if customSourceOrder {
+			if customHexPoolRank > 0 {
+				usePreHexPoolPhase = true
+				prePhaseOrder = deliveryOrder
+				prePhaseAllowPaid = true
+				prePhaseMaxSourceRank = customHexPoolRank - 1
+			}
+		} else if len(preHexPoolOrder) > 0 {
+			usePreHexPoolPhase = true
+		}
+	}
 
-	if hasHexPool && len(preHexPoolOrder) > 0 {
+	if usePreHexPoolPhase {
 		candidates, _ := s.listCandidatesForMedia(media, seasons, 1000)
-		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, preHexPoolOrder)
+		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, prePhaseOrder, prePhaseAllowPaid, prePhaseMaxSourceRank)
 		report.MatchedItems += matched
 		report.DispatchedUnits += dispatched
 		for _, m := range methods {
@@ -1029,7 +1084,7 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 		if dispatched == 0 && !(s.isDryRun() && matched > 0) {
 			s.searchHexPoolIntoPool(ctx, media, report)
 			candidates, _ = s.listCandidatesForMedia(media, seasons, 1000)
-			matched2, dispatched2, methods2, warns2 := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder)
+			matched2, dispatched2, methods2, warns2 := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder, true, -1)
 			report.MatchedItems += matched2
 			report.DispatchedUnits += dispatched2
 			for _, m := range methods2 {
@@ -1042,7 +1097,7 @@ func (s *Service) GrabWantedItemNow(ctx context.Context, subscriptionID, wantedI
 			s.searchHexPoolIntoPool(ctx, media, report)
 		}
 		candidates, _ := s.listCandidatesForMedia(media, seasons, 1000)
-		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder)
+		matched, dispatched, methods, warns := s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, []database.SubscriptionWantedItem{*wanted}, candidates, true, deliveryOrder, true, -1)
 		report.MatchedItems = matched
 		report.DispatchedUnits = dispatched
 		report.DeliveryMethods = methods
@@ -1210,6 +1265,7 @@ func (s *Service) watchPinnedSharesForSubscription(ctx context.Context, sub *dat
 			ReceiveCode:  sh.ReceiveCode,
 			Provider:     shProvider,
 			FileIDs:      selectedFileIDs,
+			FileNames:    shareFileNamesByIDs(entries, selectedFileIDs),
 			PipelineHint: s.buildPipelineHint(sub, media, matchedUnits),
 		})
 		if tErr != nil {
@@ -1360,11 +1416,51 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 
 	for i := range attempts {
 		att := &attempts[i]
+		sub, sErr := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, att.SubscriptionID)
+		if sErr != nil || sub == nil || sub.Status == database.SubscriptionStatusPaused {
+			continue
+		}
 		var unitIDs []uint
 		_ = json.Unmarshal([]byte(att.UnitsJSON), &unitIDs)
 
 		st, cErr := s.delivery.CheckCloudOffline(ctx, att.TargetStorageID, att.OfflineTaskID, att.RemotePath)
 		if cErr == nil && st.State == "completed" {
+			var media *database.MediaItem
+			media, _ = s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID)
+			var pipeErr error
+			if media != nil && att.PipelineJobID == nil {
+				if offlinePipe, ok := s.delivery.(CloudOfflinePipelineBackend); ok {
+					var units []database.SubscriptionWantedItem
+					if len(unitIDs) > 0 {
+						_ = s.store.DB.Where("id IN ?", unitIDs).Find(&units).Error
+					}
+					pipeJobID, pErr := offlinePipe.CompleteCloudOfflinePipeline(ctx, CloudOfflineCompleteRequest{
+						StorageID:    att.TargetStorageID,
+						TaskID:       att.OfflineTaskID,
+						ItemName:     strings.TrimSpace(st.Message),
+						PipelineHint: s.buildPipelineHint(sub, media, units),
+					})
+					if pErr != nil {
+						pipeErr = pErr
+					} else if pipeJobID > 0 {
+						att.PipelineJobID = &pipeJobID
+					}
+				}
+			}
+			if pipeErr != nil {
+				att.Status = database.AttemptStatusFailed
+				att.Blacklisted = true
+				att.FailureReason = fmt.Sprintf("云端离线完成后触发整理流水线失败: %v", pipeErr)
+				_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
+				s.releaseWantedForImmediateFallback(unitIDs)
+				timedOut++
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: att.SubscriptionID,
+					EventType:      "cloud_offline_pipeline_failed",
+					Summary:        att.FailureReason,
+				})
+				continue
+			}
 			att.Status = database.AttemptStatusImported
 			_ = s.store.Subscriptions.SaveAttempt(s.store.DB, att)
 			snap := matcher.QualitySnapshot{Version: matcher.SnapshotVersion}
@@ -1387,11 +1483,9 @@ func (s *Service) PollCloudOfflineAttempts(ctx context.Context) (completed int, 
 				EventType:      "cloud_offline_completed",
 				Summary:        fmt.Sprintf("云端离线任务完成（%d 单元），已进入整理/STRM 环节", len(unitIDs)),
 			})
-			if sub, sErr := s.store.Subscriptions.GetSubscriptionByID(s.store.DB, att.SubscriptionID); sErr == nil {
-				if media, mErr := s.store.Subscriptions.GetMediaItemByID(s.store.DB, sub.MediaItemID); mErr == nil {
-					seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, sub.MediaItemID)
-					s.recomputeStatusNow(sub, media, seasons)
-				}
+			if sub != nil && media != nil {
+				seasons, _ := s.store.Subscriptions.ListMediaSeasons(s.store.DB, sub.MediaItemID)
+				s.recomputeStatusNow(sub, media, seasons)
 			}
 			continue
 		}
@@ -1492,6 +1586,7 @@ type scoredCandidate struct {
 	matchedUnits []database.SubscriptionWantedItem
 	method       string
 	tierRank     int
+	sourceRank   int
 }
 
 func (s *Service) evaluateAndDispatchCandidates(
@@ -1503,7 +1598,7 @@ func (s *Service) evaluateAndDispatchCandidates(
 	candidates []database.ResourceCandidate,
 	forceImmediate bool,
 ) (matchedCount int, dispatchedUnits int, usedMethods []string, warnings []string) {
-	return s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, forceImmediate, s.effectiveDeliveryOrder(sub))
+	return s.evaluateAndDispatchCandidatesWithOrder(ctx, sub, media, seasons, pending, candidates, forceImmediate, s.effectiveDeliveryOrder(sub), true, -1)
 }
 
 func (s *Service) evaluateAndDispatchCandidatesWithOrder(
@@ -1515,11 +1610,14 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 	candidates []database.ResourceCandidate,
 	forceImmediate bool,
 	deliveryOrder []string,
+	allowPaidLazyUnlock bool,
+	maxSourceRank int,
 ) (matchedCount int, dispatchedUnits int, usedMethods []string, warnings []string) {
 	candidates = s.filterCandidatesForSubscription(sub, candidates)
 	if len(pending) == 0 || len(candidates) == 0 || len(deliveryOrder) == 0 {
 		return 0, 0, nil, nil
 	}
+	sourceRankMap, _, customSourceOrder := s.subscriptionSourcePriorityMap(sub)
 
 	ident := mediaIdentityFromDB(media, seasons)
 	storageID := s.resolveTargetStorageID(sub)
@@ -1660,7 +1758,18 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 			}
 		}
 
-		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "")
+		srcRank := 0
+		if customSourceOrder {
+			var matchedSrc bool
+			srcRank, matchedSrc = resolveCandidateSourceRank(cand, sourceRankMap)
+			if !matchedSrc {
+				continue
+			}
+			if maxSourceRank >= 0 && srcRank > maxSourceRank {
+				continue
+			}
+		}
+		method, tierRank := resolveDeliveryMethodForCandidate(cand, deliveryOrder, storageProvider, s.delivery, storageID, s.downloaders != nil && s.resolveDownloaderID(sub) != "", allowPaidLazyUnlock)
 		if method == "" {
 			continue
 		}
@@ -1674,11 +1783,17 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 			matchedUnits: units,
 			method:       method,
 			tierRank:     tierRank,
+			sourceRank:   srcRank,
 		})
 	}
 
-	// Sort by Cloud-First tier priority first, then higher quality score (with series-group bonus), then more units covered.
+	// Sort by explicit custom source priority first (when sub.SourceIDsJSON is ordered),
+	// then Cloud-First tier priority, then higher quality score (with series-group bonus),
+	// then more units covered, then lower unlock point cost (prefer free/unlocked candidates).
 	sort.Slice(scored, func(i, j int) bool {
+		if customSourceOrder && scored[i].sourceRank != scored[j].sourceRank {
+			return scored[i].sourceRank < scored[j].sourceRank
+		}
 		if scored[i].tierRank != scored[j].tierRank {
 			return scored[i].tierRank < scored[j].tierRank
 		}
@@ -1687,6 +1802,10 @@ func (s *Service) evaluateAndDispatchCandidatesWithOrder(
 		}
 		if len(scored[i].matchedUnits) != len(scored[j].matchedUnits) {
 			return len(scored[i].matchedUnits) > len(scored[j].matchedUnits)
+		}
+		ci, cj := candidateEffectiveUnlockCost(scored[i].cand), candidateEffectiveUnlockCost(scored[j].cand)
+		if ci != cj {
+			return ci < cj
 		}
 		return scored[i].cand.ID > scored[j].cand.ID
 	})
@@ -1937,6 +2056,25 @@ func (s *Service) executeCloudDelivery(
 		return len(claimedIDs), nil
 
 	case "cloud_share":
+		// Two-stage lazy unlock: only resolve locked share links after ranking selects this candidate,
+		// and never unlock during dry-run.
+		if strings.TrimSpace(sc.cand.DownloadURL) == "" && candidateCanLazyUnlock(sc.cand) {
+			if s.isDryRun() {
+				costNote := ""
+				if sc.cand.UnlockCost > 0 {
+					costNote = fmt.Sprintf("，预计解锁消耗 %d 积分", sc.cand.UnlockCost)
+				}
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: sub.ID,
+					EventType:      "dry_run_cloud_share",
+					Summary:        fmt.Sprintf("[演练] 命中待解锁网盘分享候选（%s，覆盖 %d 单元%s）: %s", sc.cand.Provider, len(units), costNote, sc.cand.Title),
+				})
+				return 0, nil
+			}
+			if uErr := s.resolveLazyCandidatePayload(ctx, sub, &sc.cand); uErr != nil {
+				return 0, uErr
+			}
+		}
 		var selectedFileIDs []string
 		// Pre-inspect share files when supported to allow selective episode transfer & detect expired links early.
 		entries, shareTitle, listErr := s.delivery.ListShareFiles(ctx, storageID, sc.cand.DownloadURL, sc.cand.ReceiveCode)
@@ -2021,12 +2159,17 @@ func (s *Service) executeCloudDelivery(
 		_ = s.store.Subscriptions.CreateAttempt(s.store.DB, attempt)
 		s.bindEpisodeClaims(epClaimIDs, attempt.ID, sc.cand.DownloadURL)
 
+		var selectedFileNames []string
+		if len(selectedFileIDs) > 0 {
+			selectedFileNames = shareFileNamesByIDs(entries, selectedFileIDs)
+		}
 		outcome, tErr := s.delivery.TransferShare(ctx, ShareTransferRequest{
 			StorageID:    storageID,
 			ShareURL:     sc.cand.DownloadURL,
 			ReceiveCode:  sc.cand.ReceiveCode,
 			Provider:     sc.cand.Provider,
 			FileIDs:      selectedFileIDs,
+			FileNames:    selectedFileNames,
 			PipelineHint: s.buildPipelineHint(sub, media, units),
 		})
 		if tErr != nil {
@@ -2045,6 +2188,7 @@ func (s *Service) executeCloudDelivery(
 		}
 
 		s.markTransferSucceeded(sub, attempt, claimedIDs, outcome, qualSnap)
+		s.rememberGrabbedMutableShare(sub, media, sc.cand.Provider, sc.cand.DownloadURL, sc.cand.ReceiveCode)
 		_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
 			SubscriptionID: sub.ID,
 			EventType:      "cloud_share_transferred",
@@ -2056,6 +2200,27 @@ func (s *Service) executeCloudDelivery(
 		rawURL := sc.cand.DownloadURL
 		if rawURL == "" {
 			rawURL = sc.cand.ED2K
+		}
+		if rawURL == "" && candidateCanLazyUnlock(sc.cand) {
+			if s.isDryRun() {
+				costNote := ""
+				if sc.cand.UnlockCost > 0 {
+					costNote = fmt.Sprintf("，预计解锁消耗 %d 积分", sc.cand.UnlockCost)
+				}
+				_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+					SubscriptionID: sub.ID,
+					EventType:      "dry_run_cloud_offline",
+					Summary:        fmt.Sprintf("[演练] 命中待解锁云离线候选（%d 单元%s）: %s", len(units), costNote, sc.cand.Title),
+				})
+				return 0, nil
+			}
+			if uErr := s.resolveLazyCandidatePayload(ctx, sub, &sc.cand); uErr != nil {
+				return 0, uErr
+			}
+			rawURL = sc.cand.DownloadURL
+			if rawURL == "" {
+				rawURL = sc.cand.ED2K
+			}
 		}
 		if rawURL == "" {
 			return 0, fmt.Errorf("离线候选缺少链接")
@@ -2380,6 +2545,32 @@ func (s *Service) collectEpisodeEvidenceFromFiles(sub *database.Subscription, se
 	}
 }
 
+func shareFileNamesByIDs(entries []ShareFileEntry, ids []string) []string {
+	if len(entries) == 0 || len(ids) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			want[id] = true
+		}
+	}
+	seen := make(map[string]bool, len(want))
+	names := make([]string, 0, len(want))
+	for _, entry := range entries {
+		if !want[strings.TrimSpace(entry.ID)] {
+			continue
+		}
+		name := strings.TrimSpace(entry.Name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return names
+}
+
 func (s *Service) buildPipelineHint(sub *database.Subscription, media *database.MediaItem, units []database.SubscriptionWantedItem) MediaPipelineHint {
 	hint := MediaPipelineHint{
 		SubscriptionID:     sub.ID,
@@ -2393,9 +2584,31 @@ func (s *Service) buildPipelineHint(sub *database.Subscription, media *database.
 		PlaybackStorageID:  strings.TrimSpace(sub.PlaybackStorageID),
 		Origin:             "subscription",
 	}
-	if media.Kind == "tv" && len(units) > 0 && units[0].SeasonNumber > 0 {
-		sn := units[0].SeasonNumber
-		hint.SeasonNumber = &sn
+	for _, u := range units {
+		if sel := decodeSelectionState(u.SelectionStateJSON); sel != nil && sel.UpgradePending {
+			hint.OverwriteExisting = true
+			break
+		}
+	}
+	if media.Kind == "tv" && len(units) > 0 {
+		commonSeason := 0
+		consistent := true
+		for _, u := range units {
+			if u.SeasonNumber <= 0 {
+				consistent = false
+				break
+			}
+			if commonSeason == 0 {
+				commonSeason = u.SeasonNumber
+			} else if u.SeasonNumber != commonSeason {
+				consistent = false
+				break
+			}
+		}
+		if consistent && commonSeason > 0 {
+			sn := commonSeason
+			hint.SeasonNumber = &sn
+		}
 	}
 	return hint
 }
@@ -2424,13 +2637,117 @@ func (s *Service) selectSourcesForSubscription(sub *database.Subscription) []Sou
 	if len(bound) == 0 {
 		return all
 	}
-	out := make([]SourceInstanceDescriptor, 0, len(all))
-	for _, src := range all {
-		if sliceContainsFold(bound, src.ID) || sliceContainsFold(bound, src.Name) || sliceContainsFold(bound, src.PluginType) {
-			out = append(out, src)
+	type rankedSource struct {
+		src  SourceInstanceDescriptor
+		rank int
+		orig int
+	}
+	ranked := make([]rankedSource, 0, len(all))
+	for origIdx, src := range all {
+		best := -1
+		for idx, b := range bound {
+			if strings.EqualFold(b, src.ID) || strings.EqualFold(b, src.Name) || strings.EqualFold(b, src.PluginType) {
+				best = idx
+				break
+			}
+		}
+		if best >= 0 {
+			ranked = append(ranked, rankedSource{src: src, rank: best, orig: origIdx})
 		}
 	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].rank != ranked[j].rank {
+			return ranked[i].rank < ranked[j].rank
+		}
+		return ranked[i].orig < ranked[j].orig
+	})
+	out := make([]SourceInstanceDescriptor, 0, len(ranked))
+	for _, r := range ranked {
+		out = append(out, r.src)
+	}
 	return out
+}
+
+// subscriptionSourcePriorityMap resolves explicit left-to-right source priority ranks from
+// sub.SourceIDsJSON. When SourceIDsJSON is empty, customOrdered is false and default delivery
+// tier priority applies.
+func (s *Service) subscriptionSourcePriorityMap(sub *database.Subscription) (map[string]int, int, bool) {
+	if sub == nil {
+		return nil, -1, false
+	}
+	bound := unmarshalStringSlice(sub.SourceIDsJSON)
+	if len(bound) == 0 {
+		return nil, -1, false
+	}
+	rankMap := make(map[string]int, len(bound)*2+4)
+	setMin := func(key string, rank int) {
+		k := strings.ToLower(strings.TrimSpace(key))
+		if k == "" {
+			return
+		}
+		if cur, ok := rankMap[k]; !ok || rank < cur {
+			rankMap[k] = rank
+		}
+	}
+	hexpoolRank := -1
+	for idx, raw := range bound {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		if norm == "" {
+			continue
+		}
+		setMin(norm, idx)
+		if norm == "hexpool" || norm == "hexpool_rapid" {
+			setMin("hexpool", idx)
+			setMin("hexpool_rapid", idx)
+			if hexpoolRank < 0 || idx < hexpoolRank {
+				hexpoolRank = idx
+			}
+		}
+	}
+	if s.sources != nil {
+		for _, src := range s.sources.ListActiveSources() {
+			best := -1
+			for idx, b := range bound {
+				if strings.EqualFold(b, src.ID) || strings.EqualFold(b, src.Name) || strings.EqualFold(b, src.PluginType) {
+					best = idx
+					break
+				}
+			}
+			if best >= 0 {
+				setMin(src.ID, best)
+				setMin(src.Name, best)
+			}
+		}
+	}
+	return rankMap, hexpoolRank, true
+}
+
+func resolveCandidateSourceRank(cand database.ResourceCandidate, rankMap map[string]int) (int, bool) {
+	if len(rankMap) == 0 {
+		return 0, true
+	}
+	srcID := strings.ToLower(strings.TrimSpace(cand.SourceInstanceID))
+	kind := strings.ToLower(strings.TrimSpace(cand.SourceKind))
+	if srcID == "hexpool" || kind == "hexpool_rapid" || kind == "hexpool" {
+		if r, ok := rankMap["hexpool"]; ok {
+			return r, true
+		}
+		if r, ok := rankMap["hexpool_rapid"]; ok {
+			return r, true
+		}
+		return 0, false
+	}
+	if srcID != "" {
+		if r, ok := rankMap[srcID]; ok {
+			return r, true
+		}
+	}
+	if prov := strings.ToLower(strings.TrimSpace(cand.Provider)); prov != "" {
+		if r, ok := rankMap[prov]; ok {
+			return r, true
+		}
+	}
+	return 0, false
 }
 
 func (s *Service) listCandidatesForMedia(media *database.MediaItem, seasons []database.MediaSeason, limit int) ([]database.ResourceCandidate, error) {
@@ -2471,9 +2788,19 @@ func (s *Service) listCandidatesForMedia(media *database.MediaItem, seasons []da
 	}, limit)
 }
 
+func (s *Service) hexpoolAllowedForSubscription(sub *database.Subscription) bool {
+	if sub == nil {
+		return true
+	}
+	bound := unmarshalStringSlice(sub.SourceIDsJSON)
+	if len(bound) == 0 {
+		return true
+	}
+	return sliceContainsFold(bound, "hexpool") || sliceContainsFold(bound, "hexpool_rapid")
+}
+
 // filterCandidatesForSubscription restricts candidates to sources bound in sub.SourceIDsJSON
-// when explicit source bindings are configured (while keeping HexPool rapid-transfer candidates,
-// which are governed separately by delivery_order).
+// when explicit source bindings are configured (including HexPool when explicitly included/excluded).
 func (s *Service) filterCandidatesForSubscription(sub *database.Subscription, candidates []database.ResourceCandidate) []database.ResourceCandidate {
 	if sub == nil || len(candidates) == 0 {
 		return candidates
@@ -2482,6 +2809,7 @@ func (s *Service) filterCandidatesForSubscription(sub *database.Subscription, ca
 	if len(bound) == 0 {
 		return candidates
 	}
+	allowHexPool := s.hexpoolAllowedForSubscription(sub)
 	allowedIDs := make(map[string]struct{}, len(bound)+4)
 	for _, b := range bound {
 		if norm := strings.ToLower(strings.TrimSpace(b)); norm != "" {
@@ -2499,7 +2827,9 @@ func (s *Service) filterCandidatesForSubscription(sub *database.Subscription, ca
 	for _, cand := range candidates {
 		srcID := strings.ToLower(strings.TrimSpace(cand.SourceInstanceID))
 		if srcID == "hexpool" || strings.EqualFold(strings.TrimSpace(cand.SourceKind), "hexpool_rapid") {
-			out = append(out, cand)
+			if allowHexPool {
+				out = append(out, cand)
+			}
 			continue
 		}
 		if srcID != "" {
@@ -2596,6 +2926,65 @@ func (s *Service) shareAutoRelinkEnabled() bool {
 	return true
 }
 
+// providerSupportsMutableShareLink reports whether a cloud provider's share link dynamically
+// reflects new files added to the shared folder without regenerating a new link.
+// 115 share links are static snapshots (new episodes require a brand new share link), so 115
+// returns false while providers like Quark / Alipan / Baidu / 123Pan / Cloud189 return true.
+func providerSupportsMutableShareLink(provider string) bool {
+	norm := strings.ToLower(strings.TrimSpace(provider))
+	if norm == "" || norm == "115" {
+		return false
+	}
+	return true
+}
+
+// rememberGrabbedMutableShare records a successfully transferred TV share link on providers
+// that support dynamic folder updates, so future episode checks inspect this link first.
+func (s *Service) rememberGrabbedMutableShare(sub *database.Subscription, media *database.MediaItem, provider, shareURL, receiveCode string) {
+	if sub == nil || media == nil || media.Kind != "tv" {
+		return
+	}
+	u := strings.TrimSpace(shareURL)
+	if u == "" {
+		return
+	}
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if prov == "" {
+		prov = inferProviderFromURL(u)
+	}
+	if !providerSupportsMutableShareLink(prov) {
+		return
+	}
+	rc := strings.TrimSpace(receiveCode)
+	existing := unmarshalPinnedShares(sub.PinnedSharesJSON)
+	nowStr := s.now().Format(time.RFC3339)
+	next := make([]PinnedShare, 0, len(existing)+1)
+	next = append(next, PinnedShare{
+		URL:           u,
+		ReceiveCode:   rc,
+		Provider:      prov,
+		Status:        "active",
+		LastCheckedAt: nowStr,
+	})
+	const maxRememberedShares = 5
+	for _, sh := range existing {
+		if strings.EqualFold(strings.TrimSpace(sh.URL), u) {
+			continue
+		}
+		if sh.Status == "expired" || sh.Status == "banned" {
+			continue
+		}
+		next = append(next, sh)
+		if len(next) >= maxRememberedShares {
+			break
+		}
+	}
+	sub.PinnedSharesJSON = mustMarshalJSON(next, "[]")
+	if s.store != nil && s.store.Subscriptions != nil {
+		_ = s.store.Subscriptions.SaveSubscription(s.store.DB, sub)
+	}
+}
+
 func resolveDeliveryMethodForCandidate(
 	cand database.ResourceCandidate,
 	order []string,
@@ -2603,7 +2992,13 @@ func resolveDeliveryMethodForCandidate(
 	delivery DeliveryBackend,
 	storageID string,
 	hasDownloader bool,
+	allowPaidLazyUnlock bool,
 ) (string, int) {
+	isPaidLazy := candidateRequiresPaidUnlock(cand)
+	if isPaidLazy && !allowPaidLazyUnlock {
+		return "", 999
+	}
+	hpRank := deliveryOrderIndex(order, "hexpool_rapid")
 	for rank, step := range order {
 		switch strings.ToLower(strings.TrimSpace(step)) {
 		case "hexpool_rapid":
@@ -2618,9 +3013,9 @@ func resolveDeliveryMethodForCandidate(
 			if storageProvider != "" && cand.Provider != "" && !strings.EqualFold(storageProvider, cand.Provider) {
 				continue
 			}
-			return "hexpool_rapid", rank
+			return "hexpool_rapid", rank * 2
 		case "cloud_share":
-			if cand.SourceKind != "cloud_share" || strings.TrimSpace(cand.DownloadURL) == "" {
+			if cand.SourceKind != "cloud_share" || (strings.TrimSpace(cand.DownloadURL) == "" && !candidateCanLazyUnlock(cand)) {
 				continue
 			}
 			if delivery != nil && storageID != "" && !delivery.SupportsShareTransfer(storageID) {
@@ -2629,15 +3024,27 @@ func resolveDeliveryMethodForCandidate(
 			if storageProvider != "" && cand.Provider != "" && !strings.EqualFold(storageProvider, cand.Provider) {
 				continue
 			}
-			return "cloud_share", rank
+			if isPaidLazy {
+				// Paid lazy-unlock shares (e.g. Dian115 points) rank behind free shares and
+				// behind hexpool_rapid when HexPool follows cloud_share, staying ahead of offline/PT.
+				if hpRank > rank {
+					return "cloud_share", hpRank*2 + 1
+				}
+				return "cloud_share", rank*2 + 1
+			}
+			return "cloud_share", rank * 2
 		case "cloud_offline":
-			if cand.SourceKind != "magnet" && strings.TrimSpace(cand.ED2K) == "" {
+			isOfflineKind := cand.SourceKind == "magnet" || cand.SourceKind == "ed2k" || strings.TrimSpace(cand.ED2K) != ""
+			if !isOfflineKind || (strings.TrimSpace(cand.DownloadURL) == "" && strings.TrimSpace(cand.ED2K) == "" && !candidateCanLazyUnlock(cand)) {
 				continue
 			}
 			if delivery != nil && storageID != "" && !delivery.SupportsOfflineDownload(storageID) {
 				continue
 			}
-			return "cloud_offline", rank
+			if isPaidLazy {
+				return "cloud_offline", rank*2 + 1
+			}
+			return "cloud_offline", rank * 2
 		case "pt_upload":
 			if !hasDownloader {
 				continue
@@ -2648,7 +3055,7 @@ func resolveDeliveryMethodForCandidate(
 			if strings.TrimSpace(cand.DownloadURL) == "" {
 				continue
 			}
-			return "pt_upload", rank
+			return "pt_upload", rank * 2
 		}
 	}
 	return "", 999
@@ -3023,6 +3430,58 @@ func (s *Service) fetchSourceWithDedup(
 		season = pending[0].SeasonNumber
 	}
 
+	// TMDB-indexed sources (like dian115) ignore title aliases; query once per distinct pending season
+	// so we never hammer the site with duplicate alias requests.
+	if strings.EqualFold(strings.TrimSpace(src.PluginType), "dian115") {
+		if media.TMDBID <= 0 {
+			return out
+		}
+		targetSeasons := []int{0}
+		if media.Kind == "tv" {
+			seenS := make(map[int]struct{})
+			targetSeasons = nil
+			for _, u := range pending {
+				sn := u.SeasonNumber
+				if sn <= 0 {
+					sn = 1
+				}
+				if _, dup := seenS[sn]; !dup {
+					seenS[sn] = struct{}{}
+					targetSeasons = append(targetSeasons, sn)
+				}
+			}
+			if len(targetSeasons) == 0 {
+				targetSeasons = []int{1}
+			}
+		}
+		primaryQuery := media.Title
+		if len(queries) > 0 && strings.TrimSpace(queries[0]) != "" {
+			primaryQuery = queries[0]
+		}
+		for _, sn := range targetSeasons {
+			req := vfsplugin.SourceSearchRequest{
+				Query:    primaryQuery,
+				TMDBID:   media.TMDBID,
+				IMDbID:   media.IMDbID,
+				DoubanID: media.DoubanID,
+				Kind:     media.Kind,
+				Year:     media.Year,
+				Season:   sn,
+				Limit:    60,
+			}
+			res, sErr := s.sources.SearchSource(ctx, src.ID, req)
+			if sErr != nil {
+				out.warnings = append(out.warnings, fmt.Sprintf("源 %s TMDB(%d) 查询失败: %v", src.Name, media.TMDBID, sErr))
+				continue
+			}
+			if res != nil {
+				out.warnings = append(out.warnings, res.Warnings...)
+				out.items = append(out.items, res.Items...)
+			}
+		}
+		return out
+	}
+
 	hasExactID := strings.TrimSpace(media.IMDbID) != "" || strings.TrimSpace(media.DoubanID) != ""
 	if isPTSourceDescriptor(src) && hasExactID {
 		primaryQuery := ""
@@ -3174,4 +3633,94 @@ func (s *Service) hydrateTorrentCandidateMetadata(ctx context.Context, cand *dat
 		_, _ = s.store.Subscriptions.UpsertCandidate(s.store.DB, cand)
 	}
 	return changed, nil
+}
+
+func candidateCanLazyUnlock(cand database.ResourceCandidate) bool {
+	return cand.RequiresUnlock &&
+		strings.TrimSpace(cand.SourceInstanceID) != "" &&
+		strings.TrimSpace(cand.ExternalID) != ""
+}
+
+func candidateEffectiveUnlockCost(cand database.ResourceCandidate) int {
+	if !cand.RequiresUnlock || strings.TrimSpace(cand.DownloadURL) != "" {
+		return 0
+	}
+	if cand.UnlockCost < 0 {
+		return 0
+	}
+	return cand.UnlockCost
+}
+
+func candidateRequiresPaidUnlock(cand database.ResourceCandidate) bool {
+	return candidateEffectiveUnlockCost(cand) > 0
+}
+
+// resolveLazyCandidatePayload unlocks a locked cloud share / offline candidate on demand via
+// FetchSourcePayload (with AllowPaidUnlock=false so the source plugin enforces its auto-unlock
+// toggle and point-budget guardrails) and persists the resolved URL back to resource_candidates.
+func (s *Service) resolveLazyCandidatePayload(ctx context.Context, sub *database.Subscription, cand *database.ResourceCandidate) error {
+	if cand == nil || !candidateCanLazyUnlock(*cand) {
+		return nil
+	}
+	if s.sources == nil {
+		return fmt.Errorf("资源源服务未初始化，无法按需解锁候选")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, defaultSourceGrabTimeout)
+	defer cancel()
+
+	payload, err := s.sources.FetchSourcePayload(callCtx, cand.SourceInstanceID, vfsplugin.SourcePayloadRequest{
+		ExternalID:      cand.ExternalID,
+		DownloadURL:     cand.DownloadURL,
+		AllowPaidUnlock: false,
+	})
+	if err != nil {
+		if sub != nil && s.store != nil && s.store.Subscriptions != nil {
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "lazy_unlock_skipped",
+				DedupeKey:      fmt.Sprintf("lazy_unlock:%d:%s", sub.ID, cand.Fingerprint),
+				Summary:        fmt.Sprintf("跳过待解锁候选（%s）: %v", cand.Title, err),
+			})
+		}
+		return err
+	}
+	if payload == nil {
+		return fmt.Errorf("资源源返回了空的解锁结果")
+	}
+
+	resolvedURL := strings.TrimSpace(payload.URL)
+	if resolvedURL == "" {
+		resolvedURL = strings.TrimSpace(payload.Magnet)
+	}
+	if resolvedURL == "" {
+		return fmt.Errorf("资源源解锁成功但未返回有效链接")
+	}
+
+	cand.DownloadURL = resolvedURL
+	if rc := strings.TrimSpace(payload.ReceiveCode); rc != "" {
+		cand.ReceiveCode = rc
+	}
+	if strings.HasPrefix(strings.ToLower(resolvedURL), "ed2k://") {
+		cand.ED2K = resolvedURL
+	}
+	cand.RequiresUnlock = false
+	cand.UnlockCost = 0
+
+	if s.store != nil && s.store.Subscriptions != nil {
+		if cand.ID > 0 {
+			_, _ = s.store.Subscriptions.UpsertCandidate(s.store.DB, cand)
+		}
+		if sub != nil {
+			costDesc := "0 积分（免费/已解锁缓存）"
+			if payload.CostPoints > 0 {
+				costDesc = fmt.Sprintf("消耗 %d 积分", payload.CostPoints)
+			}
+			_ = s.store.Subscriptions.RecordActivity(s.store.DB, &database.SubscriptionActivity{
+				SubscriptionID: sub.ID,
+				EventType:      "lazy_unlock_succeeded",
+				Summary:        fmt.Sprintf("已按需解锁候选（%s）: %s", costDesc, cand.Title),
+			})
+		}
+	}
+	return nil
 }

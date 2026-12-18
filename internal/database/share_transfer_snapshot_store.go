@@ -2,6 +2,7 @@ package database
 
 import (
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -38,6 +39,18 @@ func (s *ShareTransferSnapshotStore) LatestPending(db *gorm.DB, savePath string,
 func (s *ShareTransferSnapshotStore) ListPending(db *gorm.DB, savePath string, taskIndex int) ([]ShareTransferSnapshot, error) {
 	var snapshots []ShareTransferSnapshot
 	if err := db.Where("save_path = ? AND task_index = ? AND status = ? AND pipeline_job_id = 0", savePath, taskIndex, "pending").
+		Order("created_at ASC, id ASC").
+		Find(&snapshots).Error; err != nil {
+		return nil, err
+	}
+	return snapshots, nil
+}
+
+// ListProtectedPipeline returns unfinished snapshots bound to a MediaPipelineJob (pipeline_job_id > 0)
+// so that unhinted scheduled/manual organizer scans do not steal or misidentify locked subscription items.
+func (s *ShareTransferSnapshotStore) ListProtectedPipeline(db *gorm.DB, savePath string, taskIndex int) ([]ShareTransferSnapshot, error) {
+	var snapshots []ShareTransferSnapshot
+	if err := db.Where("save_path = ? AND task_index = ? AND pipeline_job_id > 0 AND status IN ?", savePath, taskIndex, []string{"pending", "processing"}).
 		Order("created_at ASC, id ASC").
 		Find(&snapshots).Error; err != nil {
 		return nil, err
@@ -85,6 +98,48 @@ func (s *ShareTransferSnapshotStore) Complete(db *gorm.DB, id uint, filesJSON st
 		values["files_json"] = filesJSON
 	}
 	return db.Model(&ShareTransferSnapshot{}).Where("id = ?", id).Updates(values).Error
+}
+
+// Fail marks a snapshot as failed/released so it no longer permanently blocks unhinted organizer scans.
+func (s *ShareTransferSnapshotStore) Fail(db *gorm.DB, id uint) error {
+	if id == 0 {
+		return nil
+	}
+	return db.Model(&ShareTransferSnapshot{}).
+		Where("id = ? AND status IN ?", id, []string{"pending", "processing"}).
+		Update("status", "failed").Error
+}
+
+// FailByPipelineJobID marks all unfinished snapshots bound to a pipeline job as failed/released.
+func (s *ShareTransferSnapshotStore) FailByPipelineJobID(db *gorm.DB, jobID uint) error {
+	if jobID == 0 {
+		return nil
+	}
+	return db.Model(&ShareTransferSnapshot{}).
+		Where("pipeline_job_id = ? AND status IN ?", jobID, []string{"pending", "processing"}).
+		Update("status", "failed").Error
+}
+
+// ResetForRetry resets a failed/processing snapshot back to pending so a retried pipeline job can reuse it.
+func (s *ShareTransferSnapshotStore) ResetForRetry(db *gorm.DB, id uint) error {
+	if id == 0 {
+		return nil
+	}
+	return db.Model(&ShareTransferSnapshot{}).
+		Where("id = ?", id).
+		Update("status", "pending").Error
+}
+
+// ExpireStale marks ancient unfinished snapshots as expired so dead snapshots never block forever.
+func (s *ShareTransferSnapshotStore) ExpireStale(db *gorm.DB, olderThan time.Duration) (int64, error) {
+	if olderThan <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().Add(-olderThan)
+	res := db.Model(&ShareTransferSnapshot{}).
+		Where("status IN ? AND updated_at < ?", []string{"pending", "processing"}, cutoff).
+		Update("status", "expired")
+	return res.RowsAffected, res.Error
 }
 
 func (s *ShareTransferSnapshotStore) ExistingOriginalNames(db *gorm.DB, names []string) (map[string]bool, error) {

@@ -1,9 +1,13 @@
-import { ArrowDown, ArrowUp } from "lucide-react"
+import { Zap } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { DELIVERY_LABELS, moveOrderStep } from "./constants"
-import type { PrepareSeasonSummary } from "./types"
+import {
+  isDefaultSourceOrder,
+  sortSubscriptionSources,
+  subscriptionSourceTypeMeta,
+} from "./constants"
+import type { PrepareSeasonSummary, PrepareSourceOption } from "./types"
 
 export function SubscriptionStatusBadge({ status }: { status: string }) {
   switch (status) {
@@ -83,54 +87,216 @@ export function SeasonChipsPicker({
   )
 }
 
-export function DeliveryOrderEditor({
-  order,
+export function SourceChipsPicker({
+  sources,
+  selected,
   onChange,
-  label = "五级 Cloud-First 获取顺序",
+  label = "订阅源与优先级",
+  emptyHint = "当前未启用任何订阅源，可先创建订阅并在「源插件」或 HexPool 中启用",
 }: {
-  order: string[]
+  sources: PrepareSourceOption[]
+  selected: string[]
   onChange: (next: string[]) => void
   label?: string
+  emptyHint?: string
 }) {
+  const defaultOrdered = sortSubscriptionSources(sources)
+  const sourceById = new Map(defaultOrdered.map(s => [s.id, s]))
+
+  // Preserve exact user click order for selected sources (left-to-right = priority 1, 2, 3...)
+  const normalizedSelected: string[] = []
+  const selectedRank = new Map<string, number>()
+  for (const id of selected) {
+    if (!sourceById.has(id) || selectedRank.has(id)) continue
+    selectedRank.set(id, normalizedSelected.length)
+    normalizedSelected.push(id)
+  }
+
+  const defaultAllIds = defaultOrdered.map(s => s.id)
+  const selectedSources = normalizedSelected.map(id => sourceById.get(id)!).filter(Boolean)
+  const unselectedSources = defaultOrdered.filter(s => !selectedRank.has(s.id))
+  const selectedCount = selectedSources.length
+  const isDefaultAll = isDefaultSourceOrder(defaultOrdered, normalizedSelected)
+
+  // Group counts for quick category toggles when a category has multiple instances (e.g. multiple PT sites)
+  const multiGroups = (() => {
+    const map = new Map<string, { type: string; label: string; ids: string[] }>()
+    for (const src of defaultOrdered) {
+      const ptype = (src.plugin_type || "other").trim().toLowerCase()
+      const meta = subscriptionSourceTypeMeta(ptype)
+      const existing = map.get(ptype)
+      if (existing) {
+        existing.ids.push(src.id)
+      } else {
+        map.set(ptype, { type: ptype, label: meta.short, ids: [src.id] })
+      }
+    }
+    return Array.from(map.values()).filter(g => g.ids.length > 1)
+  })()
+
+  const toggleOne = (id: string) => {
+    if (selectedRank.has(id)) {
+      onChange(normalizedSelected.filter(item => item !== id))
+    } else {
+      onChange([...normalizedSelected, id])
+    }
+  }
+
+  const toggleGroup = (ids: string[]) => {
+    const allInGroupSelected = ids.every(id => selectedRank.has(id))
+    if (allInGroupSelected) {
+      const drop = new Set(ids)
+      onChange(normalizedSelected.filter(id => !drop.has(id)))
+    } else {
+      const next = [...normalizedSelected]
+      for (const id of ids) {
+        if (!selectedRank.has(id)) next.push(id)
+      }
+      onChange(next)
+    }
+  }
+
+  const renderChip = (src: PrepareSourceOption, rankIdx?: number) => {
+    const active = rankIdx !== undefined
+    const meta = subscriptionSourceTypeMeta(src.plugin_type)
+    const isHexPool = src.id.toLowerCase() === "hexpool" || src.plugin_type.toLowerCase() === "hexpool"
+    const showTypeTag = !isHexPool && !src.name.toLowerCase().includes(meta.short.toLowerCase())
+    return (
+      <button
+        key={src.id}
+        type="button"
+        onClick={() => toggleOne(src.id)}
+        title={
+          active
+            ? `优先级第 ${rankIdx + 1} · ${meta.groupLabel} · ${src.name}（点击取消）`
+            : `${meta.groupLabel} · ${src.name}（点击加入第 ${selectedCount + 1} 顺位）`
+        }
+        className={cn(
+          "inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+          active
+            ? isHexPool
+              ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+              : "border-primary/45 bg-primary/10 text-foreground"
+            : "border-dashed border-border bg-background text-muted-foreground opacity-75 hover:border-primary/40 hover:opacity-100"
+        )}
+      >
+        <span
+          className={cn(
+            "flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full border px-1 text-[10px] font-semibold tabular-nums leading-none",
+            active
+              ? isHexPool
+                ? "border-emerald-600 bg-emerald-600 text-white dark:border-emerald-500 dark:bg-emerald-500"
+                : "border-primary bg-primary text-primary-foreground"
+              : "border-muted-foreground/40 bg-transparent text-transparent"
+          )}
+        >
+          {active ? rankIdx + 1 : ""}
+        </span>
+        {isHexPool && <Zap className="h-3 w-3 shrink-0" />}
+        {showTypeTag && (
+          <span className={cn("rounded border px-1 py-0 text-[9.5px] leading-4", meta.badgeClass)}>
+            {meta.short}
+          </span>
+        )}
+        <span className="max-w-[140px] truncate">{src.name}</span>
+      </button>
+    )
+  }
+
   return (
-    <div className="space-y-1.5">
-      {label && <span className="text-xs font-medium text-foreground">{label}</span>}
-      <div className="space-y-1">
-        {order.map((step, idx) => (
-          <div
-            key={step}
-            className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/80 px-2.5 py-1.5 text-xs"
-          >
-            <span className="font-medium text-foreground">
-              {idx + 1}. {DELIVERY_LABELS[step] || step}
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium text-foreground">{label}</span>
+          {defaultOrdered.length > 0 && (
+            <span
+              className={cn(
+                "rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums",
+                selectedCount === 0
+                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                  : isDefaultAll
+                    ? "bg-primary/10 text-primary"
+                    : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+              )}
+            >
+              {selectedCount === 0
+                ? "未选择"
+                : isDefaultAll
+                  ? `默认顺序 ${defaultOrdered.length}/${defaultOrdered.length}`
+                  : `自定义顺位 ${selectedCount}/${defaultOrdered.length}`}
             </span>
-            <div className="flex items-center gap-1">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="h-6 w-6"
-                disabled={idx === 0}
-                onClick={() => onChange(moveOrderStep(order, idx, -1))}
-                title="上移"
-              >
-                <ArrowUp className="h-3 w-3" />
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="h-6 w-6"
-                disabled={idx === order.length - 1}
-                onClick={() => onChange(moveOrderStep(order, idx, 1))}
-                title="下移"
-              >
-                <ArrowDown className="h-3 w-3" />
-              </Button>
-            </div>
+          )}
+        </div>
+        {defaultOrdered.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {multiGroups.map(group => {
+              const count = group.ids.filter(id => selectedRank.has(id)).length
+              const active = count === group.ids.length
+              return (
+                <Button
+                  key={group.type}
+                  type="button"
+                  size="xs"
+                  variant={active ? "secondary" : "outline"}
+                  onClick={() => toggleGroup(group.ids)}
+                  title={active ? `点击取消全部 ${group.label}` : `点击追加全部 ${group.label} 到顺位末尾`}
+                >
+                  {group.label} {count}/{group.ids.length}
+                </Button>
+              )
+            })}
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={isDefaultAll}
+              onClick={() => onChange(defaultAllIds)}
+              title="按系统推荐顺序全选（免费分享 → HexPool → 颠影 → 动漫/PT）"
+            >
+              恢复默认
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              disabled={selectedCount === 0}
+              onClick={() => onChange([])}
+              title="清空后从 1 开始按点击顺序依次排定优先级"
+            >
+              清空
+            </Button>
           </div>
-        ))}
+        )}
       </div>
+
+      {defaultOrdered.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-border/80 bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
+          {emptyHint}
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedSources.map((src, idx) => renderChip(src, idx))}
+            {selectedSources.length > 0 && unselectedSources.length > 0 && (
+              <span
+                aria-hidden="true"
+                className="mx-0.5 h-5 w-px bg-border/80"
+                title="左侧为已选优先级队列，右侧为未选源"
+              />
+            )}
+            {unselectedSources.map(src => renderChip(src))}
+          </div>
+          {selectedCount === 0 ? (
+            <p className="text-[11px] text-amber-600 dark:text-amber-400">
+              请依次点击选择订阅源（第 1 个点选的排最左优先级最高）
+            </p>
+          ) : (
+            <p className="text-[10.5px] text-muted-foreground">
+              从左到右为抓取优先级（1 最高），点击已选可取消、点击右侧未选会追加到顺位末尾；可点「清空」后从 1 依次重排。
+            </p>
+          )}
+        </>
+      )}
     </div>
   )
 }

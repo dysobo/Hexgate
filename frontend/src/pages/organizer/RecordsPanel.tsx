@@ -116,7 +116,7 @@ const RecordsPanel = memo(function RecordsPanel({ records, recordsLoading, onRef
                     </div>
                     <button type="button" className="flex w-full items-center gap-1.5 text-left font-medium text-foreground" onClick={() => toggleGroup(row.key)}>
                       {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
-                      <span className="break-words">剧集 · {groupTitle}{first.tmdb_year ? ` (${first.tmdb_year})` : ""}</span>
+                      <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">剧集 · {groupTitle}{first.tmdb_year ? ` (${first.tmdb_year})` : ""}</span>
                     </button>
                     <div className="text-[11px] text-muted-foreground">
                       TMDB {first.tmdb_id || "-"} · 共 {row.records.length} 集{episodes.length > 0 ? ` · ${episodes.slice(0, 6).join("、")}${episodes.length > 6 ? "..." : ""}` : ""}
@@ -161,7 +161,7 @@ const RecordsPanel = memo(function RecordsPanel({ records, recordsLoading, onRef
                     重新整理
                   </Button>
                 </div>
-                <div className="font-medium text-foreground">
+                <div className="break-words [overflow-wrap:anywhere] font-medium text-foreground">
                   {record.media_type === "tv" ? "剧集" : "电影"} · {record.tmdb_title || "未匹配"}{record.tmdb_year ? ` (${record.tmdb_year})` : ""}
                 </div>
                 <div className="text-[11px] text-muted-foreground">

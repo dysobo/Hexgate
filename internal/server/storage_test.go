@@ -107,3 +107,90 @@ func TestResolveServerDualDriverAndStorageEndpoints(t *testing.T) {
 		t.Fatalf("GET /api/storages/folders failed: status=%d body=%s", rec3.Code, rec3.Body.String())
 	}
 }
+
+func TestListConfiguredStoragesAccountMetadataAndDefault(t *testing.T) {
+	cfg := &gcfg.Config{
+		Subscription: gcfg.SubscriptionConfig{
+			DefaultStorageID: "主力115 微信小程序",
+		},
+		Plugins: gcfg.PluginsConfig{
+			Instances: []gcfg.PluginInstance{
+				{
+					ID:       "ol-home",
+					Name:     "家里NAS",
+					Type:     "openlist",
+					Category: "storage",
+					Enabled:  true,
+					BaseURL:  "http://192.168.1.2:5244",
+					Username: "admin",
+				},
+			},
+		},
+		Cookies: gcfg.CookiesConfig{
+			MainCookies: []gcfg.CookieEntry{
+				{
+					Name:    "主力115 微信小程序",
+					Enabled: true,
+					Cookie:  "UID=89231102_R1_1760012; CID=abc; SEID=def",
+				},
+				{
+					Name:    "主力115 115 iOS",
+					Enabled: true,
+					Cookie:  "UID=89231102_R2_1760013; CID=xyz; SEID=uvw",
+				},
+			},
+		},
+	}
+
+	prevCfgPath := configPath
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	raw, _ := yaml.Marshal(cfg)
+	if err := os.WriteFile(cfgPath, raw, 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	configPath = cfgPath
+	defer func() { configPath = prevCfgPath }()
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/api/storages", listConfiguredStorages)
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/storages", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/storages status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Storages []struct {
+			ID           string   `json:"id"`
+			Name         string   `json:"name"`
+			Type         string   `json:"type"`
+			Username     string   `json:"username"`
+			UID          string   `json:"uid"`
+			CookieCount  int      `json:"cookie_count"`
+			AccountLabel string   `json:"account_label"`
+			IsDefault    bool     `json:"is_default"`
+			Aliases      []string `json:"aliases"`
+		} `json:"storages"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if len(resp.Storages) != 2 {
+		t.Fatalf("expected 2 storages, got %+v", resp.Storages)
+	}
+
+	ol := resp.Storages[0]
+	if ol.AccountLabel != "admin @ 192.168.1.2:5244" || ol.IsDefault {
+		t.Fatalf("unexpected OpenList storage metadata: %+v", ol)
+	}
+
+	acc115 := resp.Storages[1]
+	if acc115.Name != "主力115" || acc115.UID != "89231102" || acc115.CookieCount != 2 || !acc115.IsDefault {
+		t.Fatalf("unexpected 115 storage metadata: %+v", acc115)
+	}
+	if acc115.AccountLabel != "UID 89231102 · 2终端" {
+		t.Fatalf("unexpected 115 account_label = %q", acc115.AccountLabel)
+	}
+}

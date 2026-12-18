@@ -142,6 +142,7 @@ type Driver115Open struct {
 	refreshToken    string
 	expiresIn       int64
 	tokenObtainedAt int64
+	tokenRefreshed  bool
 	userID          string
 	userName        string
 	accountName     string
@@ -270,6 +271,13 @@ func (d *Driver115Open) GetTokenObtainedAt() int64 {
 	return d.tokenObtainedAt
 }
 
+// TokenRefreshed reports whether this driver instance refreshed its OAuth token via /open/refreshToken.
+func (d *Driver115Open) TokenRefreshed() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.tokenRefreshed
+}
+
 func (d *Driver115Open) Close() error {
 	if d == nil || d.httpClient == nil {
 		return nil
@@ -313,7 +321,19 @@ func (d *Driver115Open) authRequest(ctx context.Context, method, urlStr string, 
 func (d *Driver115Open) authRequestWithRetry(ctx context.Context, method, urlStr string, bodyBytes []byte, maxRetry int) ([]byte, error) {
 	start := time.Now()
 
-	if d.isTokenExpiringSoon() {
+	d.mu.RLock()
+	emptyToken := strings.TrimSpace(d.accessToken) == ""
+	hasRefresh := strings.TrimSpace(d.refreshToken) != ""
+	d.mu.RUnlock()
+
+	if emptyToken {
+		if !hasRefresh {
+			return nil, fmt.Errorf("refresh_token is empty")
+		}
+		if err := d.refreshAccessToken(ctx); err != nil {
+			return nil, fmt.Errorf("refresh access token failed: %w", err)
+		}
+	} else if d.isTokenExpiringSoon() {
 		if err := d.refreshAccessToken(ctx); err != nil {
 			log.Warnf("115 开放平台账号「%s」主动刷新令牌失败：%v", d.accountName, err)
 		}
@@ -608,6 +628,7 @@ func (d *Driver115Open) refreshAccessToken(ctx context.Context) error {
 	d.accessToken = result.Data.AccessToken
 	d.expiresIn = result.Data.ExpiresIn
 	d.tokenObtainedAt = time.Now().Unix()
+	d.tokenRefreshed = true
 	if strings.TrimSpace(result.Data.RefreshToken) != "" {
 		d.refreshToken = result.Data.RefreshToken
 	}
@@ -1094,6 +1115,7 @@ func (d *Driver115Open) getUserInfo(ctx context.Context) (*userInfoResp, error) 
 }
 
 type AccountInfoResponse struct {
+	UserID    string `json:"user_id"`
 	UserName  string `json:"user_name"`
 	Face      string `json:"face"`
 	LevelName string `json:"level_name"`
@@ -1107,11 +1129,24 @@ func (d *Driver115Open) GetAccountInfo(ctx context.Context) (*AccountInfoRespons
 	if err != nil {
 		return nil, err
 	}
+	userID := ""
+	if info.Data.UserID > 0 {
+		userID = fmt.Sprintf("%d", info.Data.UserID)
+	}
+	d.mu.Lock()
+	if userID != "" {
+		d.userID = userID
+	}
+	if info.Data.UserName != "" {
+		d.userName = info.Data.UserName
+	}
+	d.mu.Unlock()
 	face := info.Data.FaceM
 	if face == "" {
 		face = info.Data.FaceS
 	}
 	return &AccountInfoResponse{
+		UserID:    userID,
 		UserName:  info.Data.UserName,
 		Face:      face,
 		LevelName: info.Data.VipInfo.LevelName,

@@ -3,6 +3,7 @@ package plugins
 import (
 	"io"
 	"net/http"
+	neturl "net/url"
 	"strings"
 	"time"
 
@@ -115,7 +116,7 @@ func (r *Redir302) proxyCDNWithClient(w http.ResponseWriter, req *http.Request, 
 			http.Error(w, "proxy request error", http.StatusInternalServerError)
 			return
 		}
-		applyCDNRequestHeaders(proxyReq.Header, req, dlHeader)
+		applyCDNRequestHeaders(proxyReq.Header, req, dlHeader, cdnURL)
 
 		resp, peekedBody, err = r.fetchCDNResponse(cdnClient, proxyReq)
 		if err != nil {
@@ -232,7 +233,15 @@ func (r *Redir302) redirectCDN(w http.ResponseWriter, req *http.Request, cdnURL 
 	})
 }
 
-func applyCDNRequestHeaders(dest http.Header, req *http.Request, dlHeader http.Header) {
+func is115CDNURL(rawURL string) bool {
+	u, err := neturl.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return is115CookieHost(u.Hostname())
+}
+
+func applyCDNRequestHeaders(dest http.Header, req *http.Request, dlHeader http.Header, cdnURL string) {
 	hasAuth := false
 	if dlHeader != nil {
 		for k, vv := range dlHeader {
@@ -247,16 +256,22 @@ func applyCDNRequestHeaders(dest http.Header, req *http.Request, dlHeader http.H
 		}
 	}
 
-	if !hasAuth {
+	if !hasAuth && is115CDNURL(cdnURL) {
 		if dest.Get("User-Agent") == "" {
 			dest.Set("User-Agent", "Mozilla/5.0 115disk/30.5.1")
 		}
 		if dest.Get("Referer") == "" {
 			dest.Set("Referer", "https://115.com/")
 		}
+	} else if dest.Get("User-Agent") == "" && req != nil {
+		if ua := strings.TrimSpace(req.Header.Get("User-Agent")); ua != "" {
+			dest.Set("User-Agent", ua)
+		}
 	}
-	if rangeHdr := req.Header.Get("Range"); rangeHdr != "" {
-		dest.Set("Range", rangeHdr)
+	if req != nil {
+		if rangeHdr := req.Header.Get("Range"); rangeHdr != "" {
+			dest.Set("Range", rangeHdr)
+		}
 	}
 }
 

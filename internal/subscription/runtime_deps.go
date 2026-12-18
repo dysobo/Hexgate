@@ -90,6 +90,7 @@ type MediaPipelineHint struct {
 	StrmTaskIndexes    []int
 	PlaybackStorageID  string
 	Origin             string
+	OverwriteExisting  bool
 }
 
 // ShareTransferRequest requests L1/L2 cloud share transfer on a target storage instance.
@@ -100,6 +101,7 @@ type ShareTransferRequest struct {
 	Provider     string
 	SavePath     string
 	FileIDs      []string // optional: selective incremental transfer when supported
+	FileNames    []string // optional: exact filenames corresponding to FileIDs for locked top-level snapshot
 	PipelineHint MediaPipelineHint
 }
 
@@ -125,6 +127,21 @@ type CloudOfflineStatus struct {
 	State   string // "pending" | "running" | "completed" | "failed"
 	Percent float64
 	Message string
+}
+
+// CloudOfflineCompleteRequest triggers locked media pipeline organization after a cloud offline task completes.
+type CloudOfflineCompleteRequest struct {
+	StorageID    string
+	TaskID       string
+	SavePath     string
+	ItemName     string // top-level file/folder name reported by the cloud offline task
+	PipelineHint MediaPipelineHint
+}
+
+// CloudOfflinePipelineBackend is optionally implemented by DeliveryBackend to wire completed
+// cloud offline tasks into Hexgate's locked MediaPipelineJob -> Organizer -> STRM pipeline.
+type CloudOfflinePipelineBackend interface {
+	CompleteCloudOfflinePipeline(ctx context.Context, req CloudOfflineCompleteRequest) (uint, error)
 }
 
 // StagedFilePlan describes a single locally staged file that has already been
@@ -187,10 +204,23 @@ type StageUploadOutcome struct {
 
 // PipelineJobState reports the status and organized target paths of a MediaPipelineJob.
 type PipelineJobState struct {
-	Status         string // "pending" | "running" | "succeeded" | "failed" | "needs_review"
+	Status         string // "pending" | "running" | "succeeded" | "failed" | "needs_review" | "cancelled"
 	Stage          string
 	ErrorMessage   string
+	UsedOrganizer  bool
 	OrganizedPaths []string
+}
+
+// SubscriptionCleanupBackend is optionally implemented by DeliveryBackend to cancel
+// in-flight MediaPipelineJobs, snapshots, and downloader tasks when a subscription is deleted.
+type SubscriptionCleanupBackend interface {
+	CancelSubscriptionInflight(ctx context.Context, subscriptionID uint)
+}
+
+// LibraryLookupBackend is optionally implemented by DeliveryBackend to check existing
+// Emby movie library ownership during subscription reconciliation.
+type LibraryLookupBackend interface {
+	MovieInEmbyLibrary(ctx context.Context, tmdbID int) (bool, error)
 }
 
 // UpgradeDeletionRequest asks the host to move a superseded cloud file into PendingDeletion

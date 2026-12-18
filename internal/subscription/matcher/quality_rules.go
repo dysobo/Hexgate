@@ -456,7 +456,7 @@ func prefScore(val string, order []string, fallbackRank int, weight float64) flo
 func deliveryBonus(sourceKind string, order []string) float64 {
 	method := sourceKindToDelivery(sourceKind)
 	if len(order) == 0 {
-		order = []string{"pinned_share", "cloud_share", "hexpool_rapid", "cloud_offline", "pt_upload"}
+		order = []string{"cloud_share", "hexpool_rapid", "cloud_offline", "pt_upload"}
 	}
 	for i, m := range order {
 		if strings.EqualFold(m, method) {

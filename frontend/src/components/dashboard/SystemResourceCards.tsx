@@ -283,7 +283,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
         {systemLoading ? (
           <Skeleton className="h-5 w-20" />
         ) : pickingDisk ? (
-          <div className="max-h-14 space-y-1 overflow-y-auto">
+          <div className="max-h-28 space-y-1 overflow-y-auto">
             {diskPaths.map(item => (
               <button
                 key={item.path}
@@ -360,7 +360,7 @@ export const SystemResourceCards = memo(function SystemResourceCards() {
           </div>
         ) : (
           <div className="flex items-end justify-between gap-3">
-            <div className="space-y-0.5 text-xs tabular-nums">
+            <div className="shrink-0 space-y-0.5 whitespace-nowrap text-xs tabular-nums">
               <div className="font-semibold text-foreground">↓ {formatRate(latestNet?.down ?? 0)}</div>
               <div className="text-muted-foreground">↑ {formatRate(latestNet?.up ?? 0)}</div>
             </div>

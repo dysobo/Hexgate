@@ -27,7 +27,7 @@ type HexPoolPublishedFile struct {
 	Quality       string    `gorm:"size:64" json:"quality"`
 	Source        string    `gorm:"size:64" json:"source"`
 	VideoCodec    string    `gorm:"size:64" json:"video_codec"`
-	PublishOrigin string    `gorm:"index:idx_hexpool_pub_origin;size:24" json:"publish_origin"` // "dirs" | "organizer" | "manual" | ""
+	PublishOrigin string    `gorm:"index:idx_hexpool_pub_origin;size:24" json:"publish_origin"` // "strm" (legacy: "dirs" | "organizer" | "manual" | "")
 	PublishedAt   time.Time `json:"published_at"`
 	Enabled       bool      `gorm:"index:idx_hexpool_pub_enabled" json:"enabled"`
 	CreatedAt     time.Time `gorm:"autoCreateTime" json:"created_at"`
@@ -80,10 +80,7 @@ func (s *HexPoolStore) UpsertPublished(db *gorm.DB, item *HexPoolPublishedFile) 
 				item.MediaType = existing.MediaType
 			}
 		}
-		// Keep manual shares pinned as "manual" so directory diff-reconcile never unshares explicitly pinned files.
-		if strings.EqualFold(existing.PublishOrigin, "manual") && item.PublishOrigin != "manual" {
-			item.PublishOrigin = "manual"
-		} else if item.PublishOrigin == "" && existing.PublishOrigin != "" {
+		if item.PublishOrigin == "" && existing.PublishOrigin != "" {
 			item.PublishOrigin = existing.PublishOrigin
 		}
 		return db.Save(item).Error
@@ -141,6 +138,16 @@ func (s *HexPoolStore) ListEnabledPublishedByOrigins(db *gorm.DB, driverName str
 	}
 	if len(origins) > 0 {
 		tx = tx.Where("publish_origin IN ?", origins)
+	}
+	var items []HexPoolPublishedFile
+	err := tx.Order("id ASC").Find(&items).Error
+	return items, err
+}
+
+func (s *HexPoolStore) ListEnabledPublishedExcludingDrivers(db *gorm.DB, keepDrivers []string) ([]HexPoolPublishedFile, error) {
+	tx := db.Where("enabled = ?", true)
+	if len(keepDrivers) > 0 {
+		tx = tx.Where("driver_name NOT IN ?", keepDrivers)
 	}
 	var items []HexPoolPublishedFile
 	err := tx.Order("id ASC").Find(&items).Error

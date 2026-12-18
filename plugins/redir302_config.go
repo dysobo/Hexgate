@@ -181,13 +181,29 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 
 	downloadQPS := cfg.Cookies.DownloadQPS
 	var (
-		driverEntries  []*driverEntry
-		storageEntries []*driverEntry
-		poolInstances  []vfsplugin.InstanceConfig
-		seenPoolNames  = make(map[string]struct{})
-		userKeyMap     = make(map[string]string) // embyUserID -> opaque userKey
-		poolUserKeyMap = make(map[string]string) // opaque userKey -> target instance ID
+		driverEntries     []*driverEntry
+		storageEntries    []*driverEntry
+		poolInstances     []vfsplugin.InstanceConfig
+		seenPoolNames     = make(map[string]struct{})
+		userKeyMap        = make(map[string]string)   // embyUserID -> opaque userKey
+		poolUserKeyMap    = make(map[string]string)   // opaque userKey -> primary target instance ID (legacy compat)
+		poolUserKeyGroups = make(map[string][]string) // opaque userKey -> all sibling target instance IDs
 	)
+
+	addPoolUserKeyTarget := func(uk, targetID string) {
+		if uk == "" || targetID == "" {
+			return
+		}
+		if poolUserKeyMap[uk] == "" {
+			poolUserKeyMap[uk] = targetID
+		}
+		for _, existing := range poolUserKeyGroups[uk] {
+			if existing == targetID {
+				return
+			}
+		}
+		poolUserKeyGroups[uk] = append(poolUserKeyGroups[uk], targetID)
+	}
 
 	// 1. Unified Plugins.Instances (115 + custom webdav/openlist/etc.)
 	for _, inst := range cfg.ActivePluginInstances() {
@@ -212,7 +228,7 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 				for _, uid := range boundUserIDs(inst.HostPolicy.BoundEmbyUsers) {
 					uk := opaqueUserKey(uid)
 					userKeyMap[uid] = uk
-					poolUserKeyMap[uk] = inst.ID
+					addPoolUserKeyTarget(uk, inst.ID)
 				}
 				continue
 			}
@@ -260,11 +276,15 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 	}
 
 	// 2. Legacy 115 MainCookies / GuestCookies / PersonalGuestCookies
-	for i, ce := range cfg.ActiveCookies() {
-		name := cookieEntryDisplayName(ce.Name, "admin", i)
-		if _, dup := seenPoolNames[name]; dup {
+	// 使用配置原始下标 i 与统一默认前缀，保证 loadConfig 与 disableInstanceRefs 100% 对齐，
+	// 并对重名 Cookie 自动消重入池而非静默丢弃。
+	for i := range cfg.Cookies.MainCookies {
+		ce := cfg.Cookies.MainCookies[i]
+		if !ce.Enabled || strings.TrimSpace(ce.Cookie) == "" {
 			continue
 		}
+		baseName := cookieEntryDisplayName(ce.Name, defaultMainCookiePrefix, i)
+		name := uniquePoolName(baseName, seenPoolNames, i)
 		id := fmt.Sprintf("legacy-main-%d-%s", i, name)
 		poolInstances = append(poolInstances, vfsplugin.InstanceConfig{
 			ID:      id,
@@ -285,11 +305,13 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 		})
 	}
 
-	for i, ge := range cfg.ActiveGuestCookies() {
-		name := cookieEntryDisplayName(ge.Name, "guest", i)
-		if _, dup := seenPoolNames[name]; dup {
+	for i := range cfg.Cookies.GuestCookies {
+		ge := cfg.Cookies.GuestCookies[i]
+		if !ge.Enabled || strings.TrimSpace(ge.Cookie) == "" || !ge.LoadBalanceEnabled {
 			continue
 		}
+		baseName := cookieEntryDisplayName(ge.Name, defaultGuestCookiePrefix, i)
+		name := uniquePoolName(baseName, seenPoolNames, i)
 		id := fmt.Sprintf("legacy-guest-%d-%s", i, name)
 		poolInstances = append(poolInstances, vfsplugin.InstanceConfig{
 			ID:      id,
@@ -306,16 +328,17 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 		})
 	}
 
-	for i, ge := range cfg.ActivePersonalGuestCookies() {
+	for i := range cfg.Cookies.GuestCookies {
+		ge := cfg.Cookies.GuestCookies[i]
+		if !ge.Enabled || strings.TrimSpace(ge.Cookie) == "" {
+			continue
+		}
 		userIDs := ge.PersonalTransferUserIDs()
 		if len(userIDs) == 0 {
 			continue
 		}
-		name := cookieEntryDisplayName(ge.Name, "personal", i)
-		if _, dup := seenPoolNames[name]; dup {
-			continue
-		}
-		seenPoolNames[name] = struct{}{}
+		baseName := cookieEntryDisplayName(ge.Name, defaultPersonalCookiePrefix, i)
+		name := uniquePoolName(baseName, seenPoolNames, i)
 		id := fmt.Sprintf("legacy-personal-%d-%s", i, name)
 		poolInstances = append(poolInstances, vfsplugin.InstanceConfig{
 			ID:      id,
@@ -333,7 +356,7 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 		for _, userID := range userIDs {
 			uk := opaqueUserKey(userID)
 			userKeyMap[userID] = uk
-			poolUserKeyMap[uk] = id
+			addPoolUserKeyTarget(uk, id)
 		}
 	}
 
@@ -356,6 +379,7 @@ func (r *Redir302) rebuildDriversFromConfig(cfg *gcfg.Config) bool {
 		CoPlayCopyDir:      cfg.Cookies.CoPlayCopyDir,
 		CoPlaySessionTTL:   cfg.Cookies.CoPlaySessionTTL,
 		UserKeyMap:         poolUserKeyMap,
+		UserKeyGroups:      poolUserKeyGroups,
 		SeedPickCodes:      seedPickCodes,
 		Extra:              poolExtra,
 	}
@@ -676,6 +700,102 @@ func (r *Redir302) disablePluginInstances(disabledIDs []string, cause error) {
 	r.disableInstanceRefs(disabledIDs, "", "", "获取下载链接失败，遇到风控", cause)
 }
 
+const (
+	defaultMainCookiePrefix     = "admin"
+	defaultGuestCookiePrefix    = "guest"
+	defaultPersonalCookiePrefix = "personal"
+)
+
+func uniquePoolName(base string, seen map[string]struct{}, idx int) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = fmt.Sprintf("cookie#%d", idx+1)
+	}
+	if _, dup := seen[base]; !dup {
+		seen[base] = struct{}{}
+		return base
+	}
+	candidate := fmt.Sprintf("%s#%d", base, idx+1)
+	if _, dup := seen[candidate]; !dup {
+		seen[candidate] = struct{}{}
+		return candidate
+	}
+	for n := 2; ; n++ {
+		candidate = fmt.Sprintf("%s#%d", base, n)
+		if _, dup := seen[candidate]; !dup {
+			seen[candidate] = struct{}{}
+			return candidate
+		}
+	}
+}
+
+func is115RiskBlockDisable(reason string, cause error) bool {
+	if is115SecurityBlockFailure(cause) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "401") || strings.Contains(lower, "403") || strings.Contains(lower, "登录失效") || strings.Contains(lower, "认证失败") {
+		return false
+	}
+	return strings.Contains(lower, "405") ||
+		strings.Contains(lower, "阿里云阻断") ||
+		strings.Contains(lower, "风控") ||
+		strings.Contains(lower, "安全威胁") ||
+		strings.Contains(lower, "访问被阻断")
+}
+
+func countActiveMain115InConfig(cfg *gcfg.Config) int {
+	if cfg == nil {
+		return 0
+	}
+	count := 0
+	for _, mc := range cfg.Cookies.MainCookies {
+		if mc.Enabled && strings.TrimSpace(mc.Cookie) != "" {
+			count++
+		}
+	}
+	for _, inst := range cfg.Plugins.Instances {
+		if !inst.Enabled || !strings.EqualFold(strings.TrimSpace(inst.Type), "115") {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(stringFromMap(inst.Extra, "role")))
+		if role == "guest" || role == "personal" {
+			continue
+		}
+		if firstNonEmptyString(inst.Token, stringFromMap(inst.Extra, "cookie")) != "" {
+			count++
+		}
+	}
+	return count
+}
+
+func matchLegacyCookieRef(entry gcfg.CookieEntry, idx int, role, defaultPrefix, legacyFallbackPrefix, ref string) bool {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return false
+	}
+	if sameCookieEntry(entry.Name, entry.Cookie, ref, "") {
+		return true
+	}
+	entryName := cookieEntryDisplayName(entry.Name, defaultPrefix, idx)
+	legacyPrefix := fmt.Sprintf("legacy-%s-%d-", role, idx)
+	if strings.EqualFold(ref, entryName) ||
+		strings.EqualFold(ref, legacyPrefix+entryName) ||
+		strings.HasPrefix(strings.ToLower(ref), strings.ToLower(legacyPrefix)) {
+		return true
+	}
+	if legacyFallbackPrefix != "" {
+		altName := cookieEntryDisplayName(entry.Name, legacyFallbackPrefix, idx)
+		if strings.EqualFold(ref, altName) || strings.EqualFold(ref, legacyPrefix+altName) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason string, cause error) {
 	r.configMu.Lock()
 	defer r.configMu.Unlock()
@@ -687,36 +807,59 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 		}
 	}
 
+	isRiskBlock := is115RiskBlockDisable(reason, cause)
 	changed := false
+	skippedLastMain := false
+	protectedRefs := make(map[string]struct{})
 	if r.ConfigFile != "" {
 		err := gcfg.Update(r.ConfigFile, func(cfg *gcfg.Config) error {
+			activeMainCount := countActiveMain115InConfig(cfg)
 			if configName != "" || cookie != "" {
-				if disableCookieEntryInConfig(cfg.Cookies.MainCookies, configName, cookie) {
+				for i := range cfg.Cookies.MainCookies {
+					mc := &cfg.Cookies.MainCookies[i]
+					if !sameCookieEntry(mc.Name, mc.Cookie, configName, cookie) || !mc.Enabled {
+						continue
+					}
+					if isRiskBlock && activeMainCount <= 1 {
+						skippedLastMain = true
+						for ref := range refSet {
+							protectedRefs[ref] = struct{}{}
+						}
+						break
+					}
+					mc.Enabled = false
+					activeMainCount--
 					changed = true
+					break
 				}
 			} else {
 				for _, ref := range refs {
 					for i := range cfg.Cookies.MainCookies {
-						entryName := cookieEntryDisplayName(cfg.Cookies.MainCookies[i].Name, "主账号", i)
-						legacyID := fmt.Sprintf("legacy-main-%d-%s", i, entryName)
-						if sameCookieEntry(cfg.Cookies.MainCookies[i].Name, cfg.Cookies.MainCookies[i].Cookie, ref, "") ||
-							strings.EqualFold(ref, legacyID) || strings.EqualFold(ref, entryName) {
-							if cfg.Cookies.MainCookies[i].Enabled {
-								cfg.Cookies.MainCookies[i].Enabled = false
-								changed = true
-							}
+						mc := &cfg.Cookies.MainCookies[i]
+						if !matchLegacyCookieRef(*mc, i, "main", defaultMainCookiePrefix, "主账号", ref) {
+							continue
 						}
+						if !mc.Enabled {
+							continue
+						}
+						if isRiskBlock && activeMainCount <= 1 {
+							skippedLastMain = true
+							protectedRefs[strings.TrimSpace(ref)] = struct{}{}
+							continue
+						}
+						mc.Enabled = false
+						activeMainCount--
+						changed = true
 					}
 					for i := range cfg.Cookies.GuestCookies {
-						entryName := cookieEntryDisplayName(cfg.Cookies.GuestCookies[i].Name, "客账号", i)
-						legacyGuestID := fmt.Sprintf("legacy-guest-%d-%s", i, entryName)
-						legacyPersonalID := fmt.Sprintf("legacy-personal-%d-%s", i, entryName)
-						if sameCookieEntry(cfg.Cookies.GuestCookies[i].Name, cfg.Cookies.GuestCookies[i].Cookie, ref, "") ||
-							strings.EqualFold(ref, legacyGuestID) || strings.EqualFold(ref, legacyPersonalID) || strings.EqualFold(ref, entryName) {
-							if cfg.Cookies.GuestCookies[i].Enabled {
-								cfg.Cookies.GuestCookies[i].Enabled = false
-								changed = true
-							}
+						gc := &cfg.Cookies.GuestCookies[i]
+						if !matchLegacyCookieRef(*gc, i, "guest", defaultGuestCookiePrefix, "客账号", ref) &&
+							!matchLegacyCookieRef(*gc, i, "personal", defaultPersonalCookiePrefix, "客账号", ref) {
+							continue
+						}
+						if gc.Enabled {
+							gc.Enabled = false
+							changed = true
 						}
 					}
 				}
@@ -725,10 +868,23 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 				for i := range cfg.Plugins.Instances {
 					inst := &cfg.Plugins.Instances[i]
 					if strings.EqualFold(inst.ID, ref) || (cookie == "" && strings.EqualFold(inst.Name, ref)) {
-						if inst.Enabled {
-							inst.Enabled = false
-							changed = true
+						if !inst.Enabled {
+							continue
 						}
+						role := strings.ToLower(strings.TrimSpace(stringFromMap(inst.Extra, "role")))
+						isMain115 := strings.EqualFold(strings.TrimSpace(inst.Type), "115") && role != "guest" && role != "personal"
+						if isMain115 && isRiskBlock && activeMainCount <= 1 {
+							skippedLastMain = true
+							protectedRefs[strings.TrimSpace(ref)] = struct{}{}
+							protectedRefs[strings.TrimSpace(inst.ID)] = struct{}{}
+							protectedRefs[strings.TrimSpace(inst.Name)] = struct{}{}
+							continue
+						}
+						inst.Enabled = false
+						if isMain115 {
+							activeMainCount--
+						}
+						changed = true
 					}
 				}
 			}
@@ -745,28 +901,61 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 		}
 	}
 
+	// 运行时兜底：即便无 ConfigFile（或仅运行时内存态），遇到风控阻断时也不摘除最后 1 条主 Cookie。
+	for ref := range protectedRefs {
+		delete(refSet, ref)
+	}
+
 	removed := false
 	if configName != "" || cookie != "" {
-		removed = r.removeRuntimeCookieLocked(configName, cookie)
+		if skippedLastMain {
+			// 已受唯一主 Cookie 保底保护
+		} else {
+			r.stateMu.RLock()
+			runtimeMainCount := len(r.driverEntries)
+			r.stateMu.RUnlock()
+			if isRiskBlock && runtimeMainCount <= 1 {
+				skippedLastMain = true
+			} else {
+				removed = r.removeRuntimeCookieLocked(configName, cookie)
+			}
+		}
 	} else if len(refSet) > 0 {
 		r.stateMu.Lock()
 		next := make([]*driverEntry, 0, len(r.driverEntries))
-		var removedNames []string
+		matched := make([]*driverEntry, 0, len(r.driverEntries))
 		for _, current := range r.driverEntries {
 			if current == nil {
 				continue
 			}
-			if _, hit := refSet[current.instanceID]; hit {
-				removed = true
-				removedNames = append(removedNames, current.name)
-				continue
-			}
-			if _, hit := refSet[current.name]; hit {
-				removed = true
-				removedNames = append(removedNames, current.name)
+			_, hitID := refSet[current.instanceID]
+			_, hitName := refSet[current.name]
+			if hitID || hitName {
+				matched = append(matched, current)
 				continue
 			}
 			next = append(next, current)
+		}
+		var removedNames []string
+		if len(matched) > 0 {
+			if isRiskBlock && len(next) == 0 {
+				// 至少保留 1 条主 Cookie 在池内等待冷却恢复
+				next = append(next, matched[0])
+				protectedRefs[matched[0].instanceID] = struct{}{}
+				protectedRefs[matched[0].name] = struct{}{}
+				delete(refSet, matched[0].instanceID)
+				delete(refSet, matched[0].name)
+				skippedLastMain = true
+				for _, m := range matched[1:] {
+					removed = true
+					removedNames = append(removedNames, m.name)
+				}
+			} else {
+				removed = true
+				for _, m := range matched {
+					removedNames = append(removedNames, m.name)
+				}
+			}
 		}
 		if removed {
 			r.driverEntries = next
@@ -783,13 +972,21 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 	if (changed || removed) && r.poolCfg != nil {
 		filtered := make([]vfsplugin.InstanceConfig, 0, len(r.poolCfg.Instances))
 		for _, inst := range r.poolCfg.Instances {
+			if _, protected := protectedRefs[strings.TrimSpace(inst.ID)]; protected {
+				filtered = append(filtered, inst)
+				continue
+			}
+			if _, protected := protectedRefs[strings.TrimSpace(inst.Name)]; protected {
+				filtered = append(filtered, inst)
+				continue
+			}
 			if _, hit := refSet[strings.TrimSpace(inst.ID)]; hit {
 				continue
 			}
 			if _, hit := refSet[strings.TrimSpace(inst.Name)]; hit {
 				continue
 			}
-			if configName != "" && sameCookieEntry(inst.Name, inst.Token, configName, cookie) {
+			if configName != "" && !skippedLastMain && sameCookieEntry(inst.Name, inst.Token, configName, cookie) {
 				continue
 			}
 			filtered = append(filtered, inst)
@@ -801,6 +998,26 @@ func (r *Redir302) disableInstanceRefs(refs []string, configName, cookie, reason
 		r.poolSynced = false
 		r.poolSyncedBootID = ""
 		r.poolSyncMu.Unlock()
+	}
+
+	if skippedLastMain && !changed && !removed {
+		label := firstNonEmptyString(configName, strings.Join(refs, ","))
+		detail := reason
+		if cause != nil {
+			detail += ": " + cause.Error()
+		}
+		if r.logger != nil {
+			r.logger.Warn("唯一主 115 Cookie 遇到风控阻断，已跳过自动禁用并依赖冷却恢复",
+				zap.String("account", label),
+				zap.String("reason", detail))
+		}
+		if r.store != nil {
+			acc := firstNonEmptyString(label, "未命名")
+			hexlog.New("warn", "115", "115.cookie_auto_disable_skipped").
+				Narrative("唯一主 115 账号「%s」遇到风控阻断，已跳过自动禁用并等待冷却恢复：%s", acc, detail).
+				Group("账号", hexlog.F("角色", "管理员"), hexlog.F("名称", acc), hexlog.F("原因", detail)).
+				Emit(r.store)
+		}
 	}
 
 	if changed || removed {

@@ -829,44 +829,46 @@ export default function LogsPage() {
             ]}
           />
 
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              placeholder="搜索叙事内容、文件名、路径、用户、IP..."
-              value={searchInput}
-              onChange={e => handleSearchInput(e.target.value)}
-              className="h-8.5 sm:h-8 pl-8 pr-8 text-xs"
-            />
-            {searchInput && (
-              <button
-                type="button"
-                onClick={() => applyInstantSearch("")}
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
-                aria-label="清除搜索"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+          <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:flex-1">
+            <div className="relative min-w-0 flex-1">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                placeholder="搜索叙事内容、文件名、路径、用户、IP..."
+                value={searchInput}
+                onChange={e => handleSearchInput(e.target.value)}
+                className="h-9 sm:h-8 pl-8 pr-8 text-xs"
+              />
+              {searchInput && (
+                <button
+                  type="button"
+                  onClick={() => applyInstantSearch("")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                  aria-label="清除搜索"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {Boolean(searchInput.trim() || search) && (
+              <Select value={searchDays} onValueChange={setSearchDays}>
+                <SelectTrigger
+                  className="h-9 sm:h-8 w-[96px] shrink-0 text-xs"
+                  title="搜索时间范围"
+                  aria-label="搜索时间范围"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {LOG_SEARCH_WINDOWS.map(opt => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             )}
           </div>
-
-          {Boolean(searchInput.trim() || search) && (
-            <Select value={searchDays} onValueChange={setSearchDays}>
-              <SelectTrigger
-                className="h-8 w-[96px] shrink-0 text-xs"
-                title="搜索时间范围"
-                aria-label="搜索时间范围"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {LOG_SEARCH_WINDOWS.map(opt => (
-                  <SelectItem key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
 
           {hasActiveFilters && (
             <Button
@@ -1066,7 +1068,7 @@ export default function LogsPage() {
                                       e.stopPropagation()
                                       void handleCopy(rowKey, formatEntryForCopy(entry))
                                     }}
-                                    className="rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100 focus:opacity-100"
+                                    className="hidden sm:inline-flex rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100 focus:opacity-100"
                                     title="复制叙事日志"
                                     aria-label="复制叙事日志"
                                   >
@@ -1099,7 +1101,7 @@ export default function LogsPage() {
 
                                 {shortFlow && (
                                   <span
-                                    className="inline-flex max-w-[260px] items-center gap-1 truncate rounded-md bg-secondary/75 px-1.5 py-0 font-mono text-[10.5px] leading-4 text-muted-foreground"
+                                    className="inline-flex max-w-full sm:max-w-[260px] items-center gap-1 truncate rounded-md bg-secondary/75 px-1.5 py-0 font-mono text-[10.5px] leading-4 text-muted-foreground"
                                     title={`${vm.flow?.from || ""} ➔ ${vm.flow?.to || ""}`}
                                   >
                                     <ArrowRight className="h-2.5 w-2.5 shrink-0 opacity-70" />
@@ -1113,7 +1115,7 @@ export default function LogsPage() {
                                   <span
                                     key={`${pill.label}-${pi}`}
                                     className={cn(
-                                      "inline-flex max-w-[200px] items-baseline gap-1 truncate rounded-md px-1.5 py-0 text-[10.5px] leading-4",
+                                      "inline-flex max-w-full sm:max-w-[200px] items-baseline gap-1 truncate rounded-md px-1.5 py-0 text-[10.5px] leading-4",
                                       pillToneClass(pill.tone),
                                     )}
                                     title={`${pill.label}: ${pill.value}`}
@@ -1176,7 +1178,7 @@ export default function LogsPage() {
           if (!open) setSelectedKey(null)
         }}
       >
-        <DialogContent className="lg:hidden max-w-lg p-0 overflow-hidden max-h-[85dvh] flex flex-col">
+        <DialogContent hideClose className="lg:hidden max-w-lg p-0 overflow-hidden max-h-[85dvh] flex flex-col">
           {selectedEntry && selectedVm && selectedKey && (
             <EvidenceInspectorBody
               entry={selectedEntry}
@@ -1247,8 +1249,8 @@ export default function LogsPage() {
             {/* 展示偏好 */}
             <div className="space-y-2.5 rounded-2xl border border-border/75 bg-secondary/30 p-3">
               <div className="text-[11px] font-semibold text-muted-foreground">时间线显示</div>
-              <div className="flex items-center justify-between gap-3">
-                <div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+                <div className="min-w-0 flex-1">
                   <div className="text-xs font-medium text-foreground">排序方向</div>
                   <div className="text-[11px] text-muted-foreground">选择最新动态置顶或终端流式追加</div>
                 </div>
@@ -1258,6 +1260,7 @@ export default function LogsPage() {
                     setSortOrder(next)
                     requestAnimationFrame(() => scrollToLiveEdge(next))
                   }}
+                  className="w-fit shrink-0"
                   options={[
                     { value: "newest", label: "最新在上" },
                     { value: "oldest", label: "终端流" },
@@ -1265,14 +1268,15 @@ export default function LogsPage() {
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-3 border-t border-border/50 pt-2.5">
-                <div>
+              <div className="flex flex-col gap-2 border-t border-border/50 pt-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+                <div className="min-w-0 flex-1">
                   <div className="text-xs font-medium text-foreground">行高密度</div>
                   <div className="text-[11px] text-muted-foreground">紧凑便于快速扫读，舒适留白更充足</div>
                 </div>
                 <SegmentedControl<LogDensity>
                   value={density}
                   onChange={setDensity}
+                  className="w-fit shrink-0"
                   options={[
                     { value: "compact", label: "紧凑" },
                     { value: "comfortable", label: "舒适" },

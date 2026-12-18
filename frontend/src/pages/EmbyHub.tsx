@@ -28,12 +28,31 @@ export default function EmbyHub() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">Emby</h1>
+      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <div className="flex items-center justify-between gap-3 md:min-w-0 md:justify-start">
+          <h1 className="shrink-0 text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">Emby</h1>
+          <Button variant="outline" size="sm" className="shrink-0 rounded-full md:hidden" onClick={() => navigate("/settings/emby")}>
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            风控与接入
+          </Button>
+          <div className="hidden md:block min-w-0">
+            <SegmentedControl<EmbyTab>
+              value={tab}
+              onChange={setTab}
+              options={[
+                { value: "realtime", label: "活跃与审计" },
+                { value: "cache", label: "直链缓存" },
+                { value: "segments", label: "片头片尾" },
+                { value: "users", label: "用户管理" },
+              ]}
+            />
+          </div>
+        </div>
+        <div className="min-w-0 md:hidden">
           <SegmentedControl<EmbyTab>
             value={tab}
             onChange={setTab}
+            className="w-full"
             options={[
               { value: "realtime", label: "活跃与审计" },
               { value: "cache", label: "直链缓存" },
@@ -42,7 +61,7 @@ export default function EmbyHub() {
             ]}
           />
         </div>
-        <Button variant="outline" size="sm" className="rounded-full" onClick={() => navigate("/settings/emby")}>
+        <Button variant="outline" size="sm" className="hidden shrink-0 rounded-full md:inline-flex" onClick={() => navigate("/settings/emby")}>
           <SlidersHorizontal className="h-3.5 w-3.5" />
           风控与接入
         </Button>

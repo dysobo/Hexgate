@@ -315,7 +315,7 @@ upload:
 	if err != nil {
 		t.Fatalf("expected generated STRM file: %v", err)
 	}
-	wantStrm := "http://127.0.0.1:2083/strm/api/302?storage=my-openlist&path=Movies%2FSciFi%2FDune.mkv"
+	wantStrm := "http://127.0.0.1:2083/strm/api/302?storage=my-openlist&path=%2FMovies%2FSciFi%2FDune.mkv"
 	if string(strmBytes) != wantStrm {
 		t.Fatalf("STRM mismatch:\n got: %s\nwant: %s", string(strmBytes), wantStrm)
 	}

@@ -291,7 +291,7 @@ func (m *Manager) CloseAllDrivers() {
 
 func isSourcePluginType(pluginType string) bool {
 	switch NormalizePluginType(pluginType) {
-	case "pansou", "tg", "anime", "pt":
+	case "pansou", "tg", "anime", "pt", "dian115":
 		return true
 	default:
 		return false

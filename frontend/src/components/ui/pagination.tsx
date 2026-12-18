@@ -38,7 +38,7 @@ export function Pagination({
           <div className="flex items-center gap-1">
             <span>每页</span>
             <Select value={String(pageSize)} onValueChange={v => onPageSizeChange(Number(v))}>
-              <SelectTrigger className="h-7 w-16 text-xs">
+              <SelectTrigger className="h-8 sm:h-7 w-[4.75rem] px-2.5 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -59,21 +59,21 @@ export function Pagination({
         ) : (
           <span className="text-xs text-muted-foreground">第 {page} 页 / 共 {safeTotalPages} 页</span>
         )}
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center justify-end gap-1">
           {showFirst && page > 1 && (
             <Button variant="outline" size="xs" onClick={() => onPageChange(1)}>
               {firstLabel}
             </Button>
           )}
-          <Button variant="outline" size="xs" disabled={page <= 1} onClick={() => onPageChange(page - 1)}>
+          <Button variant="outline" size="xs" disabled={page <= 1} onClick={() => onPageChange(page - 1)} aria-label="上一页">
             <ChevronLeft className="h-3.5 w-3.5" />
-            {!pageSizeOptions && "上一页"}
+            {!pageSizeOptions && <span className="hidden sm:inline">上一页</span>}
           </Button>
-          <span className="min-w-[4rem] text-center text-xs text-muted-foreground">
+          <span className="min-w-[3.5rem] text-center text-xs tabular-nums text-muted-foreground">
             {page} / {safeTotalPages}
           </span>
-          <Button variant="outline" size="xs" disabled={page >= safeTotalPages} onClick={() => onPageChange(page + 1)}>
-            {!pageSizeOptions && "下一页"}
+          <Button variant="outline" size="xs" disabled={page >= safeTotalPages} onClick={() => onPageChange(page + 1)} aria-label="下一页">
+            {!pageSizeOptions && <span className="hidden sm:inline">下一页</span>}
             <ChevronRight className="h-3.5 w-3.5" />
           </Button>
         </div>

@@ -102,7 +102,6 @@ func Run(opts Options) {
 		logger.Fatalf("初始化数据库失败: %v", err)
 	}
 	defer store.Close()
-	initCookieAutoDisable()
 	initNotificationHook()
 	reconcile115BindingGenerations(config)
 	syncAllCustomAdaptersToDisk()
@@ -128,6 +127,28 @@ func Run(opts Options) {
 
 	uploader = upload.NewUploader(configPath, logger)
 	uploader.SetStore(store)
+	uploader.SetPostUploadHooks(
+		func(ctx context.Context, taskIndex int, remotePaths []string) error {
+			if len(remotePaths) > 0 {
+				return runQueuedStrmTaskForPaths(ctx, taskIndex, remotePaths)
+			}
+			return runQueuedStrmTask(ctx, taskIndex)
+		},
+		func(ctx context.Context, driverName, remoteDir string) {
+			cfg, err := gcfg.Load(configPath)
+			if err != nil || orgService == nil {
+				return
+			}
+			idx, task, fErr := findOrganizerTaskBySourcePathForDriver(cfg, remoteDir, driverName)
+			if fErr != nil || idx < 0 || !task.Enabled {
+				return
+			}
+			result, rErr := runQueuedOrganizerTask(ctx, idx, nil)
+			if rErr == nil && task.AutoGenerateStrm && !task.DryRun && (len(result.StrmEntries) > 0 || len(result.StrmPaths) > 0) {
+				runOrganizerAutoStrm(idx, result)
+			}
+		},
+	)
 
 	watcher = upload.NewWatcher(configPath, logger, uploader)
 	if err := watcher.Start(); err != nil {

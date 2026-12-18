@@ -1,6 +1,10 @@
 package database
 
-import "gorm.io/gorm"
+import (
+	"strings"
+
+	"gorm.io/gorm"
+)
 
 type MediaPipelineJobStore struct{}
 
@@ -20,6 +24,39 @@ func (s *MediaPipelineJobStore) Get(db *gorm.DB, id uint) (*MediaPipelineJob, er
 
 func (s *MediaPipelineJobStore) Update(db *gorm.DB, id uint, values map[string]any) error {
 	return db.Model(&MediaPipelineJob{}).Where("id = ?", id).Updates(values).Error
+}
+
+func (s *MediaPipelineJobStore) List(db *gorm.DB, status string, subscriptionID uint, limit, offset int) ([]MediaPipelineJob, int64, error) {
+	q := db.Model(&MediaPipelineJob{})
+	if st := strings.TrimSpace(status); st != "" {
+		q = q.Where("status = ?", st)
+	}
+	if subscriptionID > 0 {
+		q = q.Where("subscription_id = ?", subscriptionID)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	var jobs []MediaPipelineJob
+	err := q.Order("updated_at DESC, id DESC").Limit(limit).Offset(offset).Find(&jobs).Error
+	return jobs, total, err
+}
+
+func (s *MediaPipelineJobStore) ListActiveBySubscription(db *gorm.DB, subscriptionID uint) ([]MediaPipelineJob, error) {
+	if subscriptionID == 0 {
+		return nil, nil
+	}
+	var jobs []MediaPipelineJob
+	err := db.Where("subscription_id = ? AND status IN ?", subscriptionID, []string{MediaPipelineStatusPending, MediaPipelineStatusRunning, MediaPipelineStatusNeedsReview}).
+		Order("id ASC").Find(&jobs).Error
+	return jobs, err
 }
 
 func (s *MediaPipelineJobStore) ListRecoverable(db *gorm.DB) ([]MediaPipelineJob, error) {

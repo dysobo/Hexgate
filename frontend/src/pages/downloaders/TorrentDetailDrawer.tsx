@@ -635,12 +635,20 @@ export default function TorrentDetailDrawer({
             value={tab}
             onChange={setTab}
             options={[
-              { value: "overview", label: "概览与设置" },
+              {
+                value: "overview",
+                label: (
+                  <>
+                    <span className="sm:hidden">概览</span>
+                    <span className="hidden sm:inline">概览与设置</span>
+                  </>
+                ),
+              },
               { value: "files", label: `文件 (${files.length})` },
               { value: "trackers", label: `Tracker (${trackers.length})` },
               { value: "peers", label: `节点 (${peers.length})` },
             ]}
-            className="w-fit"
+            className="w-fit max-w-full"
           />
 
           {tab === "overview" && (
@@ -717,9 +725,9 @@ export default function TorrentDetailDrawer({
                     {currentTask.num_seeds ?? 0} / {currentTask.num_leechs ?? 0}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <div className="flex flex-col gap-0.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
                   <span className="text-muted-foreground shrink-0">添加时间 / 完成时间</span>
-                  <span className="font-mono text-[11px] tabular-nums">
+                  <span className="font-mono text-[11px] tabular-nums sm:text-right">
                     {formatUnixTime(currentTask.added_at)} · {formatUnixTime(currentTask.completed_at)}
                   </span>
                 </div>
@@ -1234,7 +1242,7 @@ export default function TorrentDetailDrawer({
                       <div key={`${p.ip}-${p.port ?? idx}`} className="px-3.5 py-2.5 text-xs space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            <span className="font-mono font-semibold text-foreground">
+                            <span className="break-all font-mono font-semibold text-foreground">
                               {p.ip}{p.port ? `:${p.port}` : ""}
                             </span>
                             {(p.country_code || p.country) && (

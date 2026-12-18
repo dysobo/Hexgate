@@ -190,19 +190,19 @@ export default function AccountAndAboutPanel() {
       <section className="space-y-2.5">
         <div className="px-2 text-xs font-semibold text-muted-foreground">管理员资料与凭据</div>
         <div className="hg-inset-group divide-y divide-border">
-          <div className="flex flex-wrap items-center justify-between gap-4 p-4">
-            <div className="flex items-center gap-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 p-4">
+            <div className="flex min-w-0 flex-1 items-center gap-3.5">
               <img
                 src={profile.avatar_url || "/avater.jpg"}
                 alt={profile.display_name || "admin"}
-                className="h-12 w-12 rounded-full border border-border object-cover"
+                className="h-12 w-12 shrink-0 rounded-full border border-border object-cover"
                 onError={e => {
                   e.currentTarget.onerror = null
                   e.currentTarget.src = "/avater.jpg"
                 }}
               />
-              <div>
-                <div className="text-[14px] font-semibold text-foreground">{profile.display_name || "admin"}</div>
+              <div className="min-w-0">
+                <div className="truncate text-[14px] font-semibold text-foreground">{profile.display_name || "admin"}</div>
                 <div className="text-xs text-muted-foreground">支持 JPG / PNG / WebP，最大 5MB</div>
               </div>
             </div>
@@ -279,7 +279,7 @@ export default function AccountAndAboutPanel() {
             </div>
             <Dialog>
               <DialogTrigger asChild>
-                <Button variant="outline" size="xs">更新日志</Button>
+                <Button variant="outline" size="xs" className="w-full sm:w-auto shrink-0">更新日志</Button>
               </DialogTrigger>
               <DialogContent className="max-w-xl">
                 <DialogHeader>

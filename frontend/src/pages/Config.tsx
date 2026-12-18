@@ -530,15 +530,15 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <Label htmlFor="system_host">本机 IP 地址</Label>
-                <div className="flex gap-2">
+                <div className="flex items-center gap-2">
                   <Input
                     id="system_host"
                     value={config.system.host}
                     onChange={e => updateConfig(["system", "host"], e.target.value)}
                     placeholder="用于生成 302 跳转地址，如 192.168.1.50"
-                    className="flex-1"
+                    className="min-w-0 flex-1"
                   />
-                  <Button type="button" variant="outline" size="xs" onClick={detectHost} disabled={detectingHost}>
+                  <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={detectHost} disabled={detectingHost}>
                     {detectingHost ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
                     自动探测
                   </Button>
@@ -564,7 +564,7 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="system_proxy">出站 HTTP 代理</Label>
-                <div className="flex gap-2">
+                <div className="flex items-center gap-2">
                   <Input
                     id="system_proxy"
                     value={config.system.proxy}
@@ -573,9 +573,9 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                       setProxyTestResult(null)
                     }}
                     placeholder="留空直连，如 http://127.0.0.1:7890"
-                    className="flex-1"
+                    className="min-w-0 flex-1"
                   />
-                  <Button type="button" variant="outline" size="xs" onClick={testProxyLatency} disabled={testingProxy} className="shrink-0">
+                  <Button type="button" variant="outline" size="sm" onClick={testProxyLatency} disabled={testingProxy} className="h-9 shrink-0">
                     {testingProxy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
                     测速
                   </Button>
@@ -596,14 +596,15 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5 sm:col-span-2">
                   <Label htmlFor="system_webhook_key">外部接口 API Key</Label>
-                  <div className="flex gap-2">
+                  <div className="flex items-center gap-2">
                     <Input
                       id="system_webhook_key"
                       value={config.system.webhook_api_key}
                       onChange={e => updateConfig(["system", "webhook_api_key"], e.target.value)}
                       placeholder="Emby Webhook 与分享转存公开接口共用"
+                      className="min-w-0 flex-1"
                     />
-                    <Button type="button" variant="outline" size="xs" onClick={() => updateConfig(["system", "webhook_api_key"], generateWebhookAPIKey())}>生成</Button>
+                    <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={() => updateConfig(["system", "webhook_api_key"], generateWebhookAPIKey())}>生成</Button>
                   </div>
                 </div>
                 <div className="space-y-1.5">
@@ -728,29 +729,29 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
               contentClassName="space-y-4"
             >
               <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/25">
-                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                  <div>
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
+                  <div className="min-w-0 flex-1">
                     <div className="text-[13px] font-medium text-foreground">Emby 删除同步到 STRM</div>
                     <div className="text-xs text-muted-foreground">删除 Emby 媒体条目时自动清理本地对应 .strm 文件</div>
                   </div>
                   <Switch checked={config.emby.delete_sync_enabled} onCheckedChange={v => updateConfig(["emby", "delete_sync_enabled"], v)} />
                 </label>
-                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                  <div>
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
+                  <div className="min-w-0 flex-1">
                     <div className="text-[13px] font-medium text-foreground">同步删除远端网盘源文件</div>
                     <div className="text-xs text-muted-foreground">触发删除同步时一并清理 115 云端源文件（请谨慎开启）</div>
                   </div>
                   <Switch checked={config.emby.delete_remote_115_enabled} onCheckedChange={v => updateConfig(["emby", "delete_remote_115_enabled"], v)} />
                 </label>
-                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                  <div>
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
+                  <div className="min-w-0 flex-1">
                     <div className="text-[13px] font-medium text-foreground">Emby 播放事件通知</div>
                     <div className="text-xs text-muted-foreground">通过已启用的通知通道推送播放开始与结束事件</div>
                   </div>
                   <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />
                 </label>
-                <div className="flex items-center justify-between gap-3 px-4 py-3">
-                  <div>
+                <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-3 sm:flex-nowrap sm:gap-3 sm:px-4">
+                  <div className="min-w-0 flex-1">
                     <div className="text-[13px] font-medium text-foreground">Emby 影子库全量同步</div>
                     <div className="text-xs text-muted-foreground">手动同步已入库剧集索引供订阅去重</div>
                   </div>
@@ -763,9 +764,9 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
 
               <div className="space-y-1.5">
                 <Label>Emby Webhook 回调地址</Label>
-                <div className="flex gap-2">
-                  <Input readOnly value={embyWebhookPath} className="font-mono text-xs" />
-                  <Button type="button" variant="outline" size="icon-sm" onClick={copyEmbyWebhookPath} title="复制 Webhook 地址">
+                <div className="flex items-center gap-2">
+                  <Input readOnly value={embyWebhookPath} className="min-w-0 flex-1 font-mono text-xs" />
+                  <Button type="button" variant="outline" size="icon" className="shrink-0" onClick={copyEmbyWebhookPath} title="复制 Webhook 地址">
                     {embyWebhookCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   </Button>
                 </div>
@@ -899,13 +900,13 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
               onChange={events => updateConfig(["notification", "events"], events)}
             />
 
-            <div className="rounded-xl border border-border/75 bg-secondary/30 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
+            <div className="rounded-xl border border-border/75 bg-secondary/30 p-3.5 sm:p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
                   <h4 className="text-sm font-medium">邀请邮件 SMTP</h4>
                   <p className="mt-0.5 text-xs text-muted-foreground">仅用于向新用户发送 Emby 邀请链接，未启用时自动收起</p>
                 </div>
-                <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap text-sm">
                   <Switch checked={config.notification.email?.enabled ?? false} onCheckedChange={v => updateEmailNotification("enabled", v)} />
                   启用
                 </label>
@@ -1110,9 +1111,9 @@ function ConfigContent({ forcedSection }: { forcedSection?: ConfigTab }) {
                         </div>
                         <div className="space-y-2 md:col-span-2 xl:col-span-2">
                           <Label>接收消息服务器 URL</Label>
-                          <div className="flex gap-2">
-                            <Input readOnly value={wechatWorkCallbackPath(card.index)} />
-                            <Button type="button" variant="outline" size="icon-sm" onClick={() => copyWeChatWorkCallbackPath(card.index)} title="复制企业微信回调地址">
+                          <div className="flex items-center gap-2">
+                            <Input readOnly value={wechatWorkCallbackPath(card.index)} className="min-w-0 flex-1" />
+                            <Button type="button" variant="outline" size="icon" className="shrink-0" onClick={() => copyWeChatWorkCallbackPath(card.index)} title="复制企业微信回调地址">
                               <Copy className="h-3.5 w-3.5" />
                             </Button>
                           </div>

@@ -441,7 +441,8 @@ func (p *Plugin115) getOrCreateGuestDir(ctx context.Context, guest *poolGuestEnt
 	if cleanPath == "" {
 		return "0", nil
 	}
-	cacheKey := guest.name + "|" + cleanPath
+	guestKey := guest.accountKey()
+	cacheKey := guestKey + "|" + cleanPath
 	if cached, ok := p.guestDirCache.Load(cacheKey); ok {
 		return cached.(string), nil
 	}
@@ -457,7 +458,7 @@ func (p *Plugin115) getOrCreateGuestDir(ctx context.Context, guest *poolGuestEnt
 		} else {
 			currentPath += "/" + part
 		}
-		partCacheKey := guest.name + "|" + currentPath
+		partCacheKey := guestKey + "|" + currentPath
 		if cached, ok := p.guestDirCache.Load(partCacheKey); ok {
 			currentDirID = cached.(string)
 			continue

@@ -1,11 +1,16 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
+  detectDistinctCookieUIDs,
+  detectDuplicateSSOEntConflicts,
+  extract115SSOEnt,
   extract115UserID,
+  getCookieStableInfoKey,
   groupGuestCookieEntries,
   inferCookieAppLabel,
   isEmbyUserBoundElsewhere,
   maskCookiePreview,
+  resolveAccountInfoForIndices,
   summarize115PoolCapacity,
 } from "./cookieUtils.ts"
 import type { CookieEntry } from "../../lib/config.ts"
@@ -99,5 +104,49 @@ describe("cookieUtils multi-cookie helpers", () => {
 
     assert.equal(isEmbyUserBoundElsewhere(guests, "u1", [0, 1]), false)
     assert.equal(isEmbyUserBoundElsewhere(guests, "u2", [0, 1]), true)
+  })
+
+  it("extracts ssoent and infers terminal app labels accurately", () => {
+    assert.equal(extract115SSOEnt("UID=12345_F1_999; CID=x"), "F1")
+    assert.equal(extract115SSOEnt("UID=12345_R1_999; CID=x"), "R1")
+    assert.equal(inferCookieAppLabel("自定义", "UID=12345_F1_999; CID=x"), "115 Android")
+    assert.equal(inferCookieAppLabel("自定义", "UID=12345_R1_999; CID=x"), "微信小程序")
+    assert.equal(inferCookieAppLabel("自定义", "UID=12345_R2_999; CID=x"), "支付宝小程序")
+    assert.equal(inferCookieAppLabel("自定义", "UID=12345_I1_999; CID=x"), "115 iPad")
+  })
+
+  it("detects mixed UIDs and duplicate online ssoent conflicts", () => {
+    const entries: CookieEntry[] = [
+      mkCookie({ name: "Web1", enabled: true, cookie: "UID=1001_A1_1; CID=1" }),
+      mkCookie({ name: "Web2", enabled: true, cookie: "UID=1001_A1_2; CID=2" }),
+      mkCookie({ name: "iOS", enabled: true, cookie: "UID=1001_D1_3; CID=3" }),
+      mkCookie({ name: "DisabledWeb", enabled: false, cookie: "UID=1001_A1_4; CID=4" }),
+      mkCookie({ name: "OtherUID", enabled: true, cookie: "UID=2002_A1_5; CID=5" }),
+    ]
+
+    assert.deepEqual(detectDistinctCookieUIDs(entries), ["1001", "2002"])
+    const conflicts = detectDuplicateSSOEntConflicts(entries)
+    assert.equal(conflicts.length, 1)
+    assert.equal(conflicts[0].uid, "1001")
+    assert.equal(conflicts[0].ssoent, "A1")
+    assert.deepEqual(conflicts[0].indices, [0, 1])
+  })
+
+  it("resolves account info by stable UID key regardless of slot reordering", () => {
+    const cookieA = mkCookie({ name: "A", enabled: true, cookie: "UID=1001_A1_1; CID=1" })
+    const cookieB = mkCookie({ name: "B", enabled: true, cookie: "UID=2002_D1_2; CID=2" })
+    const keyA = getCookieStableInfoKey(cookieA.cookie)
+    const keyB = getCookieStableInfoKey(cookieB.cookie)
+    assert.equal(keyA, "uid:1001")
+    assert.equal(keyB, "uid:2002")
+
+    const cache: Record<string, AccountInfoData> = {
+      [keyA]: { user_id: 1001, user_name: "UserA", face: "", level_name: "VIP", expire: 0, total_size: 100, used_size: 10 },
+      [keyB]: { user_id: 2002, user_name: "UserB", face: "", level_name: "SVIP", expire: 0, total_size: 200, used_size: 20 },
+    }
+    // 调换顺序后，[cookieB, cookieA] 下标 0 仍精准命中 UserB，下标 1 精准命中 UserA
+    const reordered = [cookieB, cookieA]
+    assert.equal(resolveAccountInfoForIndices("guest_cookies", [0], cache, reordered)?.user_name, "UserB")
+    assert.equal(resolveAccountInfoForIndices("guest_cookies", [1], cache, reordered)?.user_name, "UserA")
   })
 })

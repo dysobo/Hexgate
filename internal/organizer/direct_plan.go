@@ -139,8 +139,13 @@ func PlanDirectTargets(ctx context.Context, input DirectTargetInput) (*DirectTar
 	for i, src := range input.Files {
 		fileName := filepath.Base(src)
 		ep := ParseMediaName(fileName)
-		if ep.Season == 0 && !hasExplicitSeasonMarker(fileName) && input.SeasonHint != nil && *input.SeasonHint > 0 {
-			ep.Season = *input.SeasonHint
+		if !ep.SeasonExplicit && !hasExplicitSeasonMarker(fileName) {
+			if dirSeason := parseSeasonFromPathDirs(strings.ReplaceAll(src, "\\", "/")); dirSeason > 0 {
+				ep.Season = dirSeason
+				ep.SeasonExplicit = true
+			} else if input.SeasonHint != nil && *input.SeasonHint > 0 && ep.Season <= 1 {
+				ep.Season = *input.SeasonHint
+			}
 		}
 		parsedList[i] = ep
 	}

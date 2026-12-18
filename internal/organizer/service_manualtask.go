@@ -127,6 +127,9 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 	}
 
 	root := buildManualTree(files, mediaExts)
+	if strings.TrimSpace(task.SourcePath) != "" {
+		s.excludeProtectedPipelineTopLevels(ctx, cleanRemotePath(task.SourcePath), index, root)
+	}
 	for _, file := range files {
 		if file.ID == "" {
 			continue
@@ -192,7 +195,11 @@ func (s *Service) RunManualTaskWithDriverResult(ctx context.Context, index int, 
 	if manualSummary != "" {
 		manualNarrative = fmt.Sprintf("手动整理「%s」已归档：%s", taskDisplayName, manualSummary)
 	}
-	manualEv := hexlog.New("success", "organizer", "organizer.complete").
+	manualLevel := "success"
+	if stats.failed > 0 {
+		manualLevel = "error"
+	}
+	manualEv := hexlog.New(manualLevel, "organizer", "organizer.complete").
 		Narrative("%s", manualNarrative).
 		Duration(elapsed).
 		Metric("处理", fmt.Sprintf("%d 项", stats.processed), "good")

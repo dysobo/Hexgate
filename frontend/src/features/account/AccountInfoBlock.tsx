@@ -54,7 +54,7 @@ export default function AccountInfoBlock({ info, loading, onRefresh, tokenRefres
     <div className="rounded-lg bg-muted/30 p-2.5 space-y-1.5">
       <div className="flex items-center gap-2">
         {info.face ? (
-          <img src={info.face} alt="" className="h-7 w-7 rounded-full object-cover border" />
+          <img src={info.face} alt="" className="h-7 w-7 shrink-0 rounded-full object-cover border" />
         ) : (
           <div className="h-7 w-7 rounded-full bg-muted flex items-center justify-center border shrink-0">
             <HardDrive className="h-3.5 w-3.5 text-muted-foreground" />
@@ -62,7 +62,7 @@ export default function AccountInfoBlock({ info, loading, onRefresh, tokenRefres
         )}
         <div className="flex flex-col min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
-            <span className="text-sm font-medium leading-tight truncate">{info.user_name || "未知用户"}</span>
+            <span className="min-w-0 flex-1 text-sm font-medium leading-tight truncate">{info.user_name || "未知用户"}</span>
             {(() => {
               const vipInfo = getVipBadge(info.level_name)
               if (!vipInfo) return null
@@ -79,7 +79,7 @@ export default function AccountInfoBlock({ info, loading, onRefresh, tokenRefres
               const expireDate = new Date(info.expire * 1000)
               if (expireDate.getTime() <= now.getTime()) return null
               return (
-                <span className="text-[10px] text-muted-foreground ml-auto shrink-0">
+                <span className="hidden sm:inline text-[10px] text-muted-foreground shrink-0">
                   到期 {expireStr}
                 </span>
               )
@@ -95,6 +95,18 @@ export default function AccountInfoBlock({ info, loading, onRefresh, tokenRefres
               {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
             </Button>
           </div>
+          {(() => {
+            const expireStr = formatVipExpire(info.expire)
+            if (!expireStr) return null
+            const now = new Date()
+            const expireDate = new Date(info.expire * 1000)
+            if (expireDate.getTime() <= now.getTime()) return null
+            return (
+              <span className="text-[10px] text-muted-foreground sm:hidden">
+                VIP 到期 {expireStr}
+              </span>
+            )
+          })()}
         </div>
       </div>
       <div className="space-y-0.5">

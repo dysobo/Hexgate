@@ -142,15 +142,34 @@ func (cr *Credential) Cookie() string {
 }
 
 func userIDFromUID(uid string) int64 {
-	userIDPart, _, ok := strings.Cut(uid, "_")
-	if !ok {
+	return ParseUserIDFromUID(uid)
+}
+
+// ParseUserIDFromUID extracts the numeric 115 user ID prefix from a Cookie UID value (e.g. "123456_A1_...").
+func ParseUserIDFromUID(uid string) int64 {
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
 		return 0
 	}
-	userID, err := strconv.ParseInt(userIDPart, 10, 64)
-	if err != nil {
+	userIDPart := uid
+	if prefix, _, ok := strings.Cut(uid, "_"); ok {
+		userIDPart = prefix
+	}
+	userID, err := strconv.ParseInt(strings.TrimSpace(userIDPart), 10, 64)
+	if err != nil || userID <= 0 {
 		return 0
 	}
 	return userID
+}
+
+// ParseSSOEntFromUID extracts the terminal/device ssoent segment from a Cookie UID value (e.g. "123456_A1_..." -> "A1").
+func ParseSSOEntFromUID(uid string) string {
+	uid = strings.TrimSpace(uid)
+	parts := strings.Split(uid, "_")
+	if len(parts) < 2 {
+		return ""
+	}
+	return strings.ToUpper(strings.TrimSpace(parts[1]))
 }
 
 // GetUser get user information

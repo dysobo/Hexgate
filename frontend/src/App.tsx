@@ -122,7 +122,7 @@ export default function App() {
               <Route path="monitor" element={<Navigate to="/emby?tab=realtime" replace />} />
               <Route path="users" element={<Navigate to="/emby?tab=users" replace />} />
               <Route path="subscriptions" element={<Navigate to="/discover?tab=subs" replace />} />
-              <Route path="hexpool" element={<Navigate to="/discover?tab=hexpool" replace />} />
+              <Route path="hexpool" element={<Navigate to="/settings/hexpool" replace />} />
               <Route path="playback/strm" element={<Navigate to="/pipeline?tab=strm" replace />} />
               <Route path="files/organizer" element={<Navigate to="/pipeline?tab=organizer" replace />} />
               <Route path="upload" element={<Navigate to="/pipeline?tab=upload" replace />} />

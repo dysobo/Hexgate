@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/internal/database"
 	"github.com/Qoo-330ml/Hexgate/internal/dualdriver"
 	"github.com/Qoo-330ml/Hexgate/internal/hexlog"
 	"github.com/Qoo-330ml/Hexgate/internal/strm"
@@ -199,19 +200,73 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			file   *vfs.File
 		}, 0, len(actions))
 		mergedTVRoot := false
-		if len(actions) == 1 && actions[0].MoveRoot && strings.HasPrefix(group.Resource, "tv:") {
+		if len(actions) == 1 && actions[0].MoveRoot && (strings.HasPrefix(group.Resource, "tv:") || strings.HasPrefix(group.Resource, "movie:")) {
 			currentPath := applyRenamedPath(actions[0].Path, renamedPaths)
 			mergeDest, children, merge, err := pathCache.prepareTVRootMerge(ctx, currentPath, actions[0].DestPath)
 			if err != nil {
 				stats.failed++
-				s.updateOrganizerRecord(actions[0].RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("检查已有剧集目录失败: %v", err)})
+				s.updateOrganizerRecord(actions[0].RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("检查已有目录失败: %v", err)})
+				s.markEpisodePlanStatus(actions[0].EpisodePlanID, database.EpisodePlanStatusFailed, "", err.Error())
 				s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.merge_check_failed").
-					Narrative("检查剧集《%s》是否已有同名目录时出错", firstNonEmptyOrg(mediaTitle, hexlog.PathLeaf(currentPath))).
+					Narrative("检查%s《%s》是否已有同名目录时出错", mediaKind, firstNonEmptyOrg(mediaTitle, hexlog.PathLeaf(currentPath))).
 					Flow(currentPath, actions[0].DestPath).
 					Error(err))
 				continue
 			}
 			if merge {
+				// For movie root merges, check target conflict against the actual primary video file
+				// instead of comparing a directory node against the target video file.
+				if strings.HasPrefix(group.Resource, "movie:") && actions[0].TargetPath != "" {
+					existing, existErr := pathCache.existingFile(ctx, actions[0].TargetPath)
+					if existErr != nil {
+						stats.failed++
+						s.updateOrganizerRecord(actions[0].RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("检查目标电影文件失败: %v", existErr)})
+						s.markEpisodePlanStatus(actions[0].EpisodePlanID, database.EpisodePlanStatusFailed, "", existErr.Error())
+						continue
+					}
+					var primarySrc *vfs.File
+					targetBase := filepath.Base(actions[0].TargetPath)
+					for i := range children {
+						if !children[i].IsDir() && strings.EqualFold(children[i].Name, targetBase) {
+							primarySrc = &children[i]
+							break
+						}
+					}
+					if primarySrc != nil {
+						s.updateOrganizerRecordIdentity(actions[0].RecordID, primarySrc)
+					}
+					if existing != nil && existing.ID != "" {
+						sameID := primarySrc != nil && existing.ID == primarySrc.ID
+						sameContent := primarySrc != nil && existing.Sha1 != "" && primarySrc.Sha1 != "" && strings.EqualFold(existing.Sha1, primarySrc.Sha1)
+						if sameID || sameContent {
+							if primarySrc != nil && !sameID {
+								_ = drv.Delete(ctx, primarySrc.ID)
+							}
+							stats.skipped++
+							s.updateOrganizerRecord(actions[0].RecordID, map[string]any{"status": "skipped", "current_path": actions[0].TargetPath, "message": "目标电影已存在"})
+							s.markEpisodePlanStatus(actions[0].EpisodePlanID, database.EpisodePlanStatusCompleted, actions[0].TargetPath, "目标已存在")
+							continue
+						}
+						if actions[0].OverwriteExisting {
+							if derr := drv.Delete(ctx, existing.ID); derr != nil {
+								stats.failed++
+								s.updateOrganizerRecord(actions[0].RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("洗版覆盖删除旧文件失败: %v", derr)})
+								s.markEpisodePlanStatus(actions[0].EpisodePlanID, database.EpisodePlanStatusFailed, "", derr.Error())
+								continue
+							}
+							pathCache.deletePath(actions[0].TargetPath)
+							s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.overwrite_existing").
+								Narrative("洗版升级已移除目标位置旧版电影「%s」，准备迁入新版本", hexlog.PathLeaf(actions[0].TargetPath)).
+								FlowLabeled("洗版覆盖", currentPath, actions[0].TargetPath).
+								Group("旧文件", hexlog.Mono("FileID", existing.ID), hexlog.F("体积", hexlog.FormatBytes(existing.Size))))
+						} else {
+							stats.failed++
+							s.updateOrganizerRecord(actions[0].RecordID, map[string]any{"status": "failed", "message": "目标路径已存在不同文件，已保留源文件避免误删"})
+							s.markEpisodePlanStatus(actions[0].EpisodePlanID, database.EpisodePlanStatusFailed, "", "目标路径已存在不同文件")
+							continue
+						}
+					}
+				}
 				mergedTVRoot = true
 				destID = mergeDest.ID
 				for _, child := range children {
@@ -224,7 +279,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				}{path: currentPath, action: actions[0], file: nil})
 				mergedTarget := sourcePath(actions[0].DestPath, filepath.Base(currentPath))
 				s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.merge_dir").
-					Narrative("目标库已存在剧集《%s》的目录，将直接把 %d 个子项合并迁入", firstNonEmptyOrg(mediaTitle, filepath.Base(currentPath)), len(children)).
+					Narrative("目标库已存在%s《%s》的目录，将直接把 %d 个子项合并迁入", mediaKind, firstNonEmptyOrg(mediaTitle, filepath.Base(currentPath)), len(children)).
 					FlowLabeled("目录合并", currentPath, mergedTarget).
 					Metric("合并项", fmt.Sprintf("%d 项", len(children))).
 					Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)))
@@ -256,12 +311,22 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 				}
 				file = found
 			}
-			s.updateOrganizerRecordIdentity(action.RecordID, file)
+			compareFile := file
+			if file.IsDir() && action.MovieVideoPath != "" {
+				videoPath := applyRenamedPath(action.MovieVideoPath, renamedPaths)
+				if vf := pathCache.getFile(videoPath); vf != nil && !vf.IsDir() {
+					compareFile = vf
+				} else if vf, vErr := pathCache.resolveFile(ctx, videoPath); vErr == nil && vf != nil && !vf.IsDir() {
+					compareFile = vf
+				}
+			}
+			s.updateOrganizerRecordIdentity(action.RecordID, compareFile)
 			if action.TargetPath != "" {
 				existing, err := pathCache.existingFile(ctx, action.TargetPath)
 				if err != nil {
 					stats.failed++
 					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("检查目标文件失败: %v", err)})
+					s.markEpisodePlanStatus(action.EpisodePlanID, database.EpisodePlanStatusFailed, "", err.Error())
 					s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.target_check_failed").
 						Narrative("检查目标路径是否已有同名文件失败：「%s」", hexlog.PathLeaf(action.TargetPath)).
 						Flow(currentPath, action.TargetPath).
@@ -269,35 +334,58 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 					continue
 				}
 				if existing != nil && existing.ID != "" {
-					if existing.ID != file.ID {
-						sameContent := existing.Sha1 != "" && file.Sha1 != "" && strings.EqualFold(existing.Sha1, file.Sha1)
+					if existing.ID != compareFile.ID {
+						sameContent := existing.Sha1 != "" && compareFile.Sha1 != "" && strings.EqualFold(existing.Sha1, compareFile.Sha1)
 						if !sameContent {
-							stats.failed++
-							s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": "目标路径已存在不同文件，已保留源文件避免误删"})
-							s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.conflict").
-								Narrative("目标路径已存在内容不同的同名文件「%s」，为防误删已保留源文件", hexlog.PathLeaf(action.TargetPath)).
-								FlowLabeled("冲突路径", currentPath, action.TargetPath).
-								Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)).
-								Group("对比",
-									hexlog.Mono("源 FileID", file.ID),
-									hexlog.F("源体积", hexlog.FormatBytes(file.Size)),
-									hexlog.Mono("源 SHA1", file.Sha1),
-									hexlog.Mono("目标 FileID", existing.ID),
-									hexlog.F("目标体积", hexlog.FormatBytes(existing.Size)),
-									hexlog.Mono("目标 SHA1", existing.Sha1),
-								))
+							if action.OverwriteExisting {
+								if derr := drv.Delete(ctx, existing.ID); derr != nil {
+									stats.failed++
+									s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("洗版覆盖删除旧文件失败: %v", derr)})
+									s.markEpisodePlanStatus(action.EpisodePlanID, database.EpisodePlanStatusFailed, "", derr.Error())
+									s.emitEvent(ctx, hexlog.New("error", "organizer", "organizer.overwrite_delete_failed").
+										Narrative("洗版升级删除目标位置旧文件「%s」失败，已保留源文件", hexlog.PathLeaf(action.TargetPath)).
+										Flow(currentPath, action.TargetPath).
+										Error(derr))
+									continue
+								}
+								pathCache.deletePath(action.TargetPath)
+								s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.overwrite_existing").
+									Narrative("洗版升级已移除目标位置旧版文件「%s」，准备移入新版本", hexlog.PathLeaf(action.TargetPath)).
+									FlowLabeled("洗版覆盖", currentPath, action.TargetPath).
+									Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)).
+									Group("旧文件", hexlog.Mono("FileID", existing.ID), hexlog.F("体积", hexlog.FormatBytes(existing.Size))))
+							} else {
+								stats.failed++
+								s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": "目标路径已存在不同文件，已保留源文件避免误删"})
+								s.markEpisodePlanStatus(action.EpisodePlanID, database.EpisodePlanStatusFailed, "", "目标路径已存在不同文件")
+								s.emitEvent(ctx, hexlog.New("warn", "organizer", "organizer.conflict").
+									Narrative("目标路径已存在内容不同的同名文件「%s」，为防误删已保留源文件", hexlog.PathLeaf(action.TargetPath)).
+									FlowLabeled("冲突路径", currentPath, action.TargetPath).
+									Group("媒体", hexlog.F("类型", mediaKind), hexlog.F("标题", mediaTitle)).
+									Group("对比",
+										hexlog.Mono("源 FileID", compareFile.ID),
+										hexlog.F("源体积", hexlog.FormatBytes(compareFile.Size)),
+										hexlog.Mono("源 SHA1", compareFile.Sha1),
+										hexlog.Mono("目标 FileID", existing.ID),
+										hexlog.F("目标体积", hexlog.FormatBytes(existing.Size)),
+										hexlog.Mono("目标 SHA1", existing.Sha1),
+									))
+								continue
+							}
+						} else {
+							dupDeletes = append(dupDeletes, dupDeleteItem{path: currentPath, action: action, file: file})
 							continue
 						}
-						dupDeletes = append(dupDeletes, dupDeleteItem{path: currentPath, action: action, file: file})
+					} else {
+						stats.skipped++
+						s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "skipped", "current_path": action.TargetPath, "message": "目标剧集已存在"})
+						s.markEpisodePlanStatus(action.EpisodePlanID, database.EpisodePlanStatusCompleted, action.TargetPath, "目标已存在")
+						s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_duplicate").
+							Narrative("目标位置已存在同一文件「%s」，已跳过重复整理", hexlog.PathLeaf(action.TargetPath)).
+							Flow(currentPath, action.TargetPath).
+							Group("凭据", hexlog.Mono("FileID", compareFile.ID), hexlog.F("体积", hexlog.FormatBytes(compareFile.Size))))
 						continue
 					}
-					stats.skipped++
-					s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "skipped", "current_path": action.TargetPath, "message": "目标剧集已存在"})
-					s.emitEvent(ctx, hexlog.New("info", "organizer", "organizer.skip_duplicate").
-						Narrative("目标位置已存在同一文件「%s」，已跳过重复整理", hexlog.PathLeaf(action.TargetPath)).
-						Flow(currentPath, action.TargetPath).
-						Group("凭据", hexlog.Mono("FileID", file.ID), hexlog.F("体积", hexlog.FormatBytes(file.Size))))
-					continue
 				}
 			}
 			fileIDs = append(fileIDs, file.ID)
@@ -357,6 +445,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			stats.failed += len(fileIDs)
 			for _, action := range actions {
 				s.updateOrganizerRecord(action.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("移动失败: %v", err)})
+				s.markEpisodePlanStatus(action.EpisodePlanID, database.EpisodePlanStatusFailed, "", fmt.Sprintf("移动失败: %v", err))
 				for _, sub := range action.MoveRecords {
 					s.updateOrganizerRecord(sub.RecordID, map[string]any{"status": "failed", "message": fmt.Sprintf("移动失败: %v", err)})
 				}
@@ -477,6 +566,7 @@ func (s *Service) executeActionGroup(ctx context.Context, drv *dualdriver.DualDr
 			}
 			if currentPath, ok := values["current_path"].(string); ok && currentPath != "" {
 				strmEntries = append(strmEntries, movedStrmEntry(currentPath, item.file))
+				s.markEpisodePlanStatus(item.action.EpisodePlanID, database.EpisodePlanStatusCompleted, currentPath, "")
 			}
 			s.updateOrganizerRecord(item.action.RecordID, values)
 		}

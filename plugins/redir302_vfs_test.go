@@ -391,3 +391,134 @@ func TestRedir302ExternalPoolUDSResolveAndInvalidate(t *testing.T) {
 		t.Fatalf("expected plugin cache invalidation via UDS, code=%d inv=%+v", invRec.Code, plug.invalidated)
 	}
 }
+
+func TestRedir302StorageStreamCachingAndRelativePathNormalization(t *testing.T) {
+	var calls int
+	var seenRefs []string
+	r := &Redir302{
+		logger:           zap.NewNop(),
+		StandardSTRMHost: "127.0.0.1:2083",
+		storageEntries: []*driverEntry{
+			{
+				name:       "alipan-main",
+				configName: "alipan-main",
+				resolveStreamFunc: func(_ context.Context, req vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
+					calls++
+					seenRefs = append(seenRefs, req.Ref)
+					return &vfsplugin.StreamResolution{
+						URL:         fmt.Sprintf("https://oss.alipan.example/movie.mkv?v=%d", calls),
+						FileName:    "Dune.mkv",
+						Mode:        vfsplugin.StreamModeRedirect,
+						CacheTTLSec: 600,
+						Account:     "alipan-main",
+						DriverType:  "alipan",
+					}, nil
+				},
+			},
+		},
+	}
+
+	// First request uses a relative path without leading "/" (legacy incremental STRM format).
+	req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:2083/strm/api/302?storage=alipan-main&path=Movies%2FDune.mkv", nil)
+	req1.RemoteAddr = "127.0.0.1:1234"
+	req1.Header.Set("User-Agent", "Infuse/8")
+	req1.Header.Set("Range", "bytes=0-1023")
+	rec1 := httptest.NewRecorder()
+	if err := r.ServeHTTP(rec1, req1, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		t.Fatal("should not fall through to next")
+		return nil
+	})); err != nil {
+		t.Fatalf("first ServeHTTP failed: %v", err)
+	}
+	if rec1.Code != http.StatusFound || rec1.Header().Get("Location") != "https://oss.alipan.example/movie.mkv?v=1" {
+		t.Fatalf("unexpected first 302: code=%d loc=%q", rec1.Code, rec1.Header().Get("Location"))
+	}
+	if !strings.Contains(rec1.Header().Get("Content-Disposition"), "Dune.mkv") {
+		t.Fatalf("expected Content-Disposition with Dune.mkv, got %q", rec1.Header().Get("Content-Disposition"))
+	}
+
+	// Second request with leading "/" and next Range should hit cache without re-calling upstream.
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:2083/strm/api/302?storage=alipan-main&path=%2FMovies%2FDune.mkv", nil)
+	req2.RemoteAddr = "127.0.0.1:1234"
+	req2.Header.Set("User-Agent", "Infuse/8")
+	req2.Header.Set("Range", "bytes=1024-2047")
+	rec2 := httptest.NewRecorder()
+	if err := r.ServeHTTP(rec2, req2, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		t.Fatal("should not fall through to next")
+		return nil
+	})); err != nil {
+		t.Fatalf("second ServeHTTP failed: %v", err)
+	}
+	if rec2.Code != http.StatusFound || rec2.Header().Get("Location") != "https://oss.alipan.example/movie.mkv?v=1" {
+		t.Fatalf("unexpected second 302: code=%d loc=%q", rec2.Code, rec2.Header().Get("Location"))
+	}
+	if calls != 1 {
+		t.Fatalf("expected cached storage stream to call upstream once, got %d", calls)
+	}
+	if len(seenRefs) != 1 || seenRefs[0] != "/Movies/Dune.mkv" {
+		t.Fatalf("expected normalized ref /Movies/Dune.mkv, got %v", seenRefs)
+	}
+
+	items := r.listDirectCacheEntries(time.Now())
+	if len(items) != 1 || items[0].DriverType != "alipan" || items[0].FileName != "Dune.mkv" {
+		t.Fatalf("expected storage direct cache entry visible in admin list, got %+v", items)
+	}
+}
+
+func TestRedir302StorageProxyDoesNotInject115Headers(t *testing.T) {
+	var seenUA, seenReferer, seenRange string
+	ossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUA = r.Header.Get("User-Agent")
+		seenReferer = r.Header.Get("Referer")
+		seenRange = r.Header.Get("Range")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.WriteString(w, "oss-bytes")
+	}))
+	defer ossSrv.Close()
+
+	r := &Redir302{
+		logger:           zap.NewNop(),
+		StandardSTRMHost: "127.0.0.1:2083",
+		cdnClient:        ossSrv.Client(),
+		storageEntries: []*driverEntry{
+			{
+				name:       "alipan-proxy",
+				configName: "alipan-proxy",
+				resolveStreamFunc: func(_ context.Context, _ vfsplugin.StreamRequest) (*vfsplugin.StreamResolution, error) {
+					return &vfsplugin.StreamResolution{
+						URL:         ossSrv.URL + "/video.mkv",
+						FileName:    "video.mkv",
+						Mode:        vfsplugin.StreamModeProxy,
+						CacheTTLSec: 600,
+						Account:     "alipan-proxy",
+						DriverType:  "alipan",
+					}, nil
+				},
+			},
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:2083/strm/api/302?storage=alipan-proxy&path=%2Fvideo.mkv", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("User-Agent", "Mozilla/5.0 EmbyWeb")
+	req.Header.Set("Range", "bytes=0-8")
+	rec := httptest.NewRecorder()
+	if err := r.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+		t.Fatal("should not fall through to next")
+		return nil
+	})); err != nil {
+		t.Fatalf("ServeHTTP failed: %v", err)
+	}
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != "oss-bytes" {
+		t.Fatalf("unexpected proxied response: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if seenReferer != "" {
+		t.Fatalf("non-115 storage proxy must not inject 115 Referer, got %q", seenReferer)
+	}
+	if strings.Contains(seenUA, "115disk") || seenUA != "Mozilla/5.0 EmbyWeb" {
+		t.Fatalf("expected client UA forwarded without 115disk UA, got %q", seenUA)
+	}
+	if seenRange != "bytes=0-8" {
+		t.Fatalf("expected Range forwarded, got %q", seenRange)
+	}
+}

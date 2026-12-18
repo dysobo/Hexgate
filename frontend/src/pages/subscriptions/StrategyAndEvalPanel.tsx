@@ -487,14 +487,14 @@ export default function StrategyAndEvalPanel({
                   isOpen ? "border-primary/50 bg-primary/[0.03]" : "border-border bg-card/60"
                 )}
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <button
                     type="button"
                     onClick={() => toggleExpandRule(r)}
                     className="min-w-0 flex-1 text-left cursor-pointer"
                   >
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-foreground">{r.name}</span>
+                      <span className="font-semibold text-foreground break-words">{r.name}</span>
                       {r.is_default && <Badge variant="teal" className="text-[10px]">默认兜底</Badge>}
                       <Badge variant="outline" className="text-[10px]">优先级 {r.priority}</Badge>
                     </div>
@@ -506,7 +506,7 @@ export default function StrategyAndEvalPanel({
                     )}
                   </button>
 
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="ml-auto flex items-center gap-1 shrink-0">
                     {!r.is_default && (
                       confirmDeleteId === r.id ? (
                         <div className="flex items-center gap-1">
@@ -690,9 +690,9 @@ export default function StrategyAndEvalPanel({
           </button>
           {evalOpen && (
             <CardContent className="space-y-2.5 border-t border-border/70 pt-3 text-xs">
-              <div className="flex gap-2">
+              <div className="flex flex-col gap-2 sm:flex-row">
                 <select
-                  className="h-9 rounded-xl border border-input bg-background px-2.5 text-xs"
+                  className="h-9 w-full sm:w-auto shrink-0 rounded-xl border border-input bg-background px-2.5 text-xs"
                   value={evalSourceKind}
                   onChange={e => setEvalSourceKind(e.target.value)}
                 >
@@ -701,7 +701,7 @@ export default function StrategyAndEvalPanel({
                   <option value="torrent">PT 种子</option>
                 </select>
                 <Input
-                  className="flex-1"
+                  className="min-w-0 flex-1"
                   placeholder="主标题，如 Dune.Part.Two.2024.2160p.WEB-DL.DV.HEVC"
                   value={evalTitle}
                   onChange={e => setEvalTitle(e.target.value)}
@@ -727,9 +727,9 @@ export default function StrategyAndEvalPanel({
                   ) : (
                     evalMatches.map(m => (
                       <div key={m.subscription_id} className="space-y-1 rounded-xl border border-border bg-background/70 p-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-foreground">命中：《{m.media_title}》</span>
-                          <Badge variant="outline" className="text-[10px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="min-w-0 break-words font-medium text-foreground">命中：《{m.media_title}》</span>
+                          <Badge variant="outline" className="shrink-0 text-[10px]">
                             {m.identity.matched_by} · 覆盖率 {Math.round((m.identity.coverage || 0) * 100)}%
                           </Badge>
                         </div>

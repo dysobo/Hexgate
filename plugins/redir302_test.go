@@ -1,14 +1,17 @@
 package plugins
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -342,18 +345,33 @@ func TestProxyEmbyPreservesUpstreamRedirect(t *testing.T) {
 func TestProxyEmbySupportsWebSocketUpgrade(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-			t.Fatalf("expected websocket upgrade header, got %q", r.Header.Get("Upgrade"))
+			http.Error(w, "missing websocket upgrade", http.StatusBadRequest)
+			return
+		}
+		origin, err := neturl.Parse(r.Header.Get("Origin"))
+		if err != nil || !strings.EqualFold(origin.Host, r.Host) {
+			http.Error(w, "origin-mismatch", http.StatusBadRequest)
+			return
 		}
 		hj, ok := w.(http.Hijacker)
 		if !ok {
-			t.Fatal("upstream response writer does not support hijacking")
+			t.Error("upstream response writer does not support hijacking")
+			return
 		}
 		conn, rw, err := hj.Hijack()
 		if err != nil {
-			t.Fatalf("hijack upstream connection: %v", err)
+			t.Errorf("hijack upstream connection: %v", err)
+			return
 		}
 		defer conn.Close()
 		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: test\r\n\r\n")
+		_ = rw.Flush()
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			t.Errorf("read upgraded client payload: %v", err)
+			return
+		}
+		_, _ = rw.WriteString("echo:" + line)
 		_ = rw.Flush()
 	}))
 	defer upstream.Close()
@@ -373,20 +391,283 @@ func TestProxyEmbySupportsWebSocketUpgrade(t *testing.T) {
 	}))
 	defer proxyServer.Close()
 
+	// 同源握手应保留原始 Host 并成功建立双向流
 	conn, err := net.Dial("tcp", strings.TrimPrefix(proxyServer.URL, "http://"))
 	if err != nil {
 		t.Fatalf("dial proxy server: %v", err)
 	}
 	defer conn.Close()
-	_, _ = fmt.Fprintf(conn, "GET /embywebsocket?api_key=test&deviceId=test HTTP/1.1\r\nHost: hexgate.local\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 512)
-	n, err := conn.Read(buf)
+	_, _ = fmt.Fprintf(conn, "GET /api/v1/ws HTTP/1.1\r\nHost: media.example.com\r\nOrigin: https://media.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
 	if err != nil {
-		t.Fatalf("read websocket response: %v", err)
+		t.Fatalf("read websocket status line: %v", err)
 	}
-	if got := string(buf[:n]); !strings.Contains(got, "101 Switching Protocols") {
-		t.Fatalf("expected websocket upgrade response, got %q", got)
+	if !strings.Contains(statusLine, "101 Switching Protocols") {
+		t.Fatalf("expected websocket upgrade response, got %q", statusLine)
+	}
+	for {
+		hdrLine, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read websocket response headers: %v", err)
+		}
+		if hdrLine == "\r\n" {
+			break
+		}
+	}
+	if _, err := conn.Write([]byte("ping\n")); err != nil {
+		t.Fatalf("write upgraded payload: %v", err)
+	}
+	echoLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read upgraded echo payload: %v", err)
+	}
+	if echoLine != "echo:ping\n" {
+		t.Fatalf("echo payload = %q, want %q", echoLine, "echo:ping\n")
+	}
+
+	// 跨源握手应仍被下游严格拦截返回 400
+	crossConn, err := net.Dial("tcp", strings.TrimPrefix(proxyServer.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial proxy server for cross-origin test: %v", err)
+	}
+	defer crossConn.Close()
+	_, _ = fmt.Fprintf(crossConn, "GET /api/v1/ws HTTP/1.1\r\nHost: media.example.com\r\nOrigin: https://evil.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+	_ = crossConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	crossResp, err := bufio.NewReader(crossConn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read cross-origin websocket response: %v", err)
+	}
+	if !strings.Contains(crossResp, "400 Bad Request") {
+		t.Fatalf("expected cross-origin websocket rejection 400, got %q", crossResp)
+	}
+}
+
+func TestProxyEmbyPreservesOriginalHostAndUpstreamTLSSNI(t *testing.T) {
+	t.Run("http preserves client host", func(t *testing.T) {
+		var gotHost string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotHost = r.Host
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		r := &Redir302{
+			EmbyURL: upstream.URL,
+			logger:  zap.NewNop(),
+		}
+		req := httptest.NewRequest(http.MethodGet, "http://media.example.com:2083/emby/System/Info/Public", nil)
+		rec := httptest.NewRecorder()
+		if err := r.proxyEmby(rec, req); err != nil {
+			t.Fatalf("proxyEmby: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if gotHost != "media.example.com:2083" {
+			t.Fatalf("upstream received Host = %q, want %q", gotHost, "media.example.com:2083")
+		}
+	})
+
+	t.Run("https internal upstream preserves client host while keeping upstream SNI", func(t *testing.T) {
+		var (
+			gotHost string
+			gotSNI  string
+		)
+		upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotHost = r.Host
+			if r.TLS != nil {
+				gotSNI = r.TLS.ServerName
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		upstreamAddr := upstream.Listener.Addr().String()
+		r := &Redir302{
+			EmbyURL: "https://upstream.example.internal",
+			logger:  zap.NewNop(),
+			proxyTransport: &http.Transport{
+				DisableCompression: true,
+				TLSClientConfig:    &tls.Config{InsecureSkipVerify: true},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, network, upstreamAddr)
+				},
+			},
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "https://media.example.com/emby/System/Info/Public", nil)
+		rec := httptest.NewRecorder()
+		if err := r.proxyEmby(rec, req); err != nil {
+			t.Fatalf("proxyEmby https: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if gotHost != "media.example.com" {
+			t.Fatalf("upstream received Host = %q, want %q", gotHost, "media.example.com")
+		}
+		if gotSNI != "upstream.example.internal" {
+			t.Fatalf("upstream TLS SNI = %q, want %q", gotSNI, "upstream.example.internal")
+		}
+	})
+
+	t.Run("public https upstream uses upstream host for normal http and client host for websocket", func(t *testing.T) {
+		var (
+			gotHost string
+			gotSNI  string
+		)
+		upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotHost = r.Host
+			if r.TLS != nil {
+				gotSNI = r.TLS.ServerName
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		upstreamAddr := upstream.Listener.Addr().String()
+		r := &Redir302{
+			EmbyURL: "https://remote-emby.example.org",
+			logger:  zap.NewNop(),
+			proxyTransport: &http.Transport{
+				DisableCompression: true,
+				TLSClientConfig:    &tls.Config{InsecureSkipVerify: true},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, network, upstreamAddr)
+				},
+			},
+		}
+
+		// 普通 HTTP 请求发往公网 HTTPS 域名：Host 应为上游域名以兼容 CF / Nginx 虚拟主机
+		httpReq := httptest.NewRequest(http.MethodGet, "https://media.example.com/emby/System/Info/Public", nil)
+		httpRec := httptest.NewRecorder()
+		if err := r.proxyEmby(httpRec, httpReq); err != nil {
+			t.Fatalf("proxyEmby public https: %v", err)
+		}
+		if httpRec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", httpRec.Code)
+		}
+		if gotHost != "remote-emby.example.org" {
+			t.Fatalf("public https normal request Host = %q, want %q", gotHost, "remote-emby.example.org")
+		}
+		if gotSNI != "remote-emby.example.org" {
+			t.Fatalf("public https TLS SNI = %q, want %q", gotSNI, "remote-emby.example.org")
+		}
+
+		// WebSocket 握手请求发往公网 HTTPS 域名：仍保留客户端原始 Host
+		wsReq := httptest.NewRequest(http.MethodGet, "https://media.example.com/api/v1/ws", nil)
+		wsReq.Header.Set("Connection", "keep-alive, Upgrade")
+		wsReq.Header.Set("Upgrade", "websocket")
+		wsRec := httptest.NewRecorder()
+		if err := r.proxyEmby(wsRec, wsReq); err != nil {
+			t.Fatalf("proxyEmby public https ws: %v", err)
+		}
+		if gotHost != "media.example.com" {
+			t.Fatalf("public https websocket Host = %q, want %q", gotHost, "media.example.com")
+		}
+		if gotSNI != "remote-emby.example.org" {
+			t.Fatalf("public https websocket TLS SNI = %q, want %q", gotSNI, "remote-emby.example.org")
+		}
+	})
+}
+
+func TestResolveEmbyProxyHost(t *testing.T) {
+	tests := []struct {
+		name       string
+		upstream   string
+		clientHost string
+		ws         bool
+		want       string
+	}{
+		{
+			name:       "http lan ip preserves client host",
+			upstream:   "http://192.168.1.10:8097",
+			clientHost: "media.example.com",
+			want:       "media.example.com",
+		},
+		{
+			name:       "http docker hostname preserves client host",
+			upstream:   "http://lux:8097",
+			clientHost: "media.example.com",
+			want:       "media.example.com",
+		},
+		{
+			name:       "http public domain preserves client host",
+			upstream:   "http://emby.example.org:8096",
+			clientHost: "media.example.com",
+			want:       "media.example.com",
+		},
+		{
+			name:       "https lan ip preserves client host",
+			upstream:   "https://192.168.1.10:8920",
+			clientHost: "media.example.com",
+			want:       "media.example.com",
+		},
+		{
+			name:       "https ipv6 loopback preserves client host",
+			upstream:   "https://[::1]:8920",
+			clientHost: "media.example.com",
+			want:       "media.example.com",
+		},
+		{
+			name:       "https localhost preserves client host",
+			upstream:   "https://localhost:8920",
+			clientHost: "media.example.com",
+			want:       "media.example.com",
+		},
+		{
+			name:       "https container hostname preserves client host",
+			upstream:   "https://emby:8920",
+			clientHost: "media.example.com",
+			want:       "media.example.com",
+		},
+		{
+			name:       "https internal suffix preserves client host",
+			upstream:   "https://lux.lan",
+			clientHost: "media.example.com",
+			want:       "media.example.com",
+		},
+		{
+			name:       "https public domain normal http uses upstream host",
+			upstream:   "https://emby.example.org:443",
+			clientHost: "media.example.com",
+			want:       "emby.example.org:443",
+		},
+		{
+			name:       "https public domain websocket preserves client host",
+			upstream:   "https://emby.example.org",
+			clientHost: "media.example.com",
+			ws:         true,
+			want:       "media.example.com",
+		},
+		{
+			name:       "empty client host falls back to upstream host",
+			upstream:   "http://192.168.1.10:8097",
+			clientHost: "",
+			want:       "192.168.1.10:8097",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := neturl.Parse(tc.upstream)
+			if err != nil {
+				t.Fatalf("parse upstream %q: %v", tc.upstream, err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://placeholder/", nil)
+			req.Host = tc.clientHost
+			if tc.ws {
+				req.Header.Set("Connection", "keep-alive, Upgrade")
+				req.Header.Set("Upgrade", "WebSocket")
+			}
+			if got := resolveEmbyProxyHost(req, u); got != tc.want {
+				t.Fatalf("resolveEmbyProxyHost() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1798,6 +2079,9 @@ func TestDisableRuntimeCookieDisables115SecurityBlock(t *testing.T) {
     - name: blocked
       enabled: true
       cookie: "UID=blocked; CID=blocked; SEID=blocked"
+    - name: backup
+      enabled: true
+      cookie: "UID=backup; CID=backup; SEID=backup"
 `
 	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
@@ -1812,6 +2096,11 @@ func TestDisableRuntimeCookieDisables115SecurityBlock(t *testing.T) {
 				configName: "blocked",
 				cookie:     "UID=blocked; CID=blocked; SEID=blocked",
 			},
+			{
+				name:       "backup",
+				configName: "backup",
+				cookie:     "UID=backup; CID=backup; SEID=backup",
+			},
 		},
 	}
 
@@ -1825,8 +2114,11 @@ func TestDisableRuntimeCookieDisables115SecurityBlock(t *testing.T) {
 	if cfg.Cookies.MainCookies[0].Enabled {
 		t.Fatal("expected cookie to be disabled for 115 security block")
 	}
-	if len(r.driverEntries) != 0 {
-		t.Fatalf("expected runtime driver to be removed, got %#v", r.driverEntries)
+	if !cfg.Cookies.MainCookies[1].Enabled {
+		t.Fatal("expected backup cookie to stay enabled")
+	}
+	if len(r.driverEntries) != 1 || r.driverEntries[0].name != "backup" {
+		t.Fatalf("expected runtime driver to keep backup only, got %#v", r.driverEntries)
 	}
 }
 

@@ -508,15 +508,15 @@ export default function SchedulePanel({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div className="relative flex items-center">
+        <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
+          <div className="relative flex w-full items-center sm:w-auto">
             <Search className="pointer-events-none absolute left-2.5 h-3 w-3 text-muted-foreground" />
             <input
               type="text"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               placeholder="筛选剧名..."
-              className="h-7 w-36 focus:w-48 rounded-lg border border-border bg-background/80 pl-7 pr-6 text-[11.5px] text-foreground placeholder:text-muted-foreground/80 outline-none transition-all focus:border-primary/40 focus:bg-background"
+              className="h-8 w-full sm:h-7 sm:w-36 sm:focus:w-48 rounded-lg border border-border bg-background/80 pl-7 pr-6 text-[11.5px] text-foreground placeholder:text-muted-foreground/80 outline-none transition-all focus:border-primary/40 focus:bg-background"
             />
             {searchQuery && (
               <button
@@ -570,8 +570,8 @@ export default function SchedulePanel({
           {/* Left Feed */}
           <div className="space-y-4.5 min-w-0">
             {focusedDate && focusedHeading && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/[0.08] px-3 py-2 text-xs text-primary">
-                <span>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/[0.08] px-3 py-2 text-xs text-primary">
+                <span className="min-w-0">
                   正在查看{" "}
                   <strong>
                     {focusedHeading.title} {focusedHeading.subtitle}
@@ -581,7 +581,7 @@ export default function SchedulePanel({
                 <Button
                   size="xs"
                   variant="outline"
-                  className="h-6 bg-background/80"
+                  className="h-6 shrink-0 bg-background/80"
                   onClick={() => setFocusedDate("")}
                 >
                   查看全部排期
@@ -971,7 +971,7 @@ export default function SchedulePanel({
                     type="button"
                     onClick={() => setSelectedDate(cell.dateStr)}
                     className={cn(
-                      "flex min-h-[72px] sm:min-h-[90px] flex-col gap-1 border-b border-border/70 p-1.5 text-left transition-colors cursor-pointer",
+                      "flex min-h-[68px] sm:min-h-[90px] flex-col gap-1 border-b border-border/70 p-1 sm:p-1.5 text-left transition-colors cursor-pointer",
                       !isRightEdge && "border-r border-border/70",
                       !cell.inCurrentMonth && "bg-muted/20 opacity-40",
                       isSelected
@@ -979,7 +979,7 @@ export default function SchedulePanel({
                         : "hover:bg-secondary/45",
                     )}
                   >
-                    <div className="flex items-center justify-between gap-1">
+                    <div className="flex flex-col items-center gap-0.5 sm:flex-row sm:items-center sm:justify-between sm:gap-1">
                       <span
                         className={cn(
                           "inline-flex h-5.5 min-w-5.5 items-center justify-center rounded-full px-1 text-[11px] font-semibold tabular-nums",
@@ -991,8 +991,8 @@ export default function SchedulePanel({
                         {cell.day}
                       </span>
                       {dayItems.length > 0 && (
-                        <span className="text-[10px] text-muted-foreground tabular-nums sm:hidden">
-                          {dayItems.length}
+                        <span className="text-[9.5px] leading-none text-muted-foreground tabular-nums sm:hidden">
+                          {dayItems.length}集
                         </span>
                       )}
                     </div>

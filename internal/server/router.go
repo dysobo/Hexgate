@@ -84,6 +84,12 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	organizer.PATCH("/plans/:plan_key", patchOrganizerEpisodePlanHandler)
 	organizer.DELETE("/plans/:plan_key", deleteOrganizerEpisodePlanHandler)
 
+	pipelines := admin.Group("/media-pipelines")
+	pipelines.GET("", listMediaPipelineJobsHandler)
+	pipelines.GET("/:id", getMediaPipelineJobHandler)
+	pipelines.POST("/:id/retry", retryMediaPipelineJobHandler)
+	pipelines.POST("/:id/release", releaseMediaPipelineJobHandler)
+
 	admin.POST("/link/inspect", inspectLinkHandler)
 	admin.POST("/link/submit", submitLinkHandler)
 

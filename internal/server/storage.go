@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/Qoo-330ml/Hexgate/internal/gcfg"
 	"github.com/Qoo-330ml/Hexgate/internal/playbackstate"
 	"github.com/Qoo-330ml/Hexgate/internal/pluginhost"
+	"github.com/Qoo-330ml/Hexgate/internal/subscription"
 	"github.com/Qoo-330ml/Hexgate/pkg/vfsplugin"
 )
 
@@ -36,21 +38,112 @@ func resolveServerDualDriver(cfg *gcfg.Config, requestedName string) (*resolvedS
 	}, nil
 }
 
+func extractStorageHost(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err == nil && parsed.Host != "" {
+		return parsed.Host
+	}
+	if !strings.Contains(trimmed, "://") {
+		if parsed2, err2 := url.Parse("http://" + trimmed); err2 == nil && parsed2.Host != "" {
+			return parsed2.Host
+		}
+	}
+	return ""
+}
+
+func extractStorageExtraAccount(extra map[string]any) string {
+	if len(extra) == 0 {
+		return ""
+	}
+	for _, key := range []string{"account", "account_name", "nickname", "username", "user", "phone", "mobile", "email"} {
+		if raw, ok := extra[key]; ok {
+			if s, ok := raw.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func buildPluginStorageAccountLabel(inst gcfg.PluginInstance) (string, string) {
+	username := strings.TrimSpace(inst.Username)
+	if username == "" {
+		username = extractStorageExtraAccount(inst.Extra)
+	}
+	host := extractStorageHost(inst.BaseURL)
+	if username != "" && host != "" {
+		return username, fmt.Sprintf("%s @ %s", username, host)
+	}
+	if username != "" {
+		return username, username
+	}
+	if host != "" {
+		return "", host
+	}
+	if rp := strings.TrimSpace(inst.RootPath); rp != "" && rp != "/" {
+		return "", rp
+	}
+	return "", ""
+}
+
+func build115AccountLabel(acc gcfg.Logical115Account) string {
+	uid := strings.TrimSpace(acc.UID)
+	if uid != "" {
+		if acc.CookieCount > 1 {
+			return fmt.Sprintf("UID %s · %d终端", uid, acc.CookieCount)
+		}
+		return fmt.Sprintf("UID %s", uid)
+	}
+	if acc.CookieCount > 1 {
+		return fmt.Sprintf("%d个终端", acc.CookieCount)
+	}
+	return ""
+}
+
+func matchesResolvedDefaultStorage(defaultID, id, name string, aliases []string) bool {
+	target := strings.TrimSpace(defaultID)
+	if target == "" {
+		return false
+	}
+	if strings.EqualFold(target, strings.TrimSpace(id)) || strings.EqualFold(target, strings.TrimSpace(name)) {
+		return true
+	}
+	for _, alias := range aliases {
+		if strings.EqualFold(target, strings.TrimSpace(alias)) {
+			return true
+		}
+	}
+	return false
+}
+
 func listConfiguredStorages(c *gin.Context) {
 	cfg, err := gcfg.Load(configPath)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	defaultStorageID := subscription.ResolveDefaultStorageID(cfg)
 	type storageSummary struct {
-		ID          string `json:"id"`
-		Name        string `json:"name"`
-		Type        string `json:"type"`
-		Enabled     bool   `json:"enabled"`
-		BaseURL     string `json:"base_url,omitempty"`
-		RootPath    string `json:"root_path,omitempty"`
-		StreamMode  string `json:"stream_mode,omitempty"`
-		InsecureTLS bool   `json:"insecure_tls,omitempty"`
+		ID           string   `json:"id"`
+		Name         string   `json:"name"`
+		Type         string   `json:"type"`
+		Enabled      bool     `json:"enabled"`
+		BaseURL      string   `json:"base_url,omitempty"`
+		RootPath     string   `json:"root_path,omitempty"`
+		Username     string   `json:"username,omitempty"`
+		UID          string   `json:"uid,omitempty"`
+		CookieCount  int      `json:"cookie_count,omitempty"`
+		AccountLabel string   `json:"account_label,omitempty"`
+		IsDefault    bool     `json:"is_default,omitempty"`
+		StreamMode   string   `json:"stream_mode,omitempty"`
+		InsecureTLS  bool     `json:"insecure_tls,omitempty"`
+		Aliases      []string `json:"aliases,omitempty"`
 	}
 	items := make([]storageSummary, 0, len(cfg.Plugins.Instances)+len(cfg.Cookies.MainCookies))
 	seen := make(map[string]struct{})
@@ -83,30 +176,32 @@ func listConfiguredStorages(c *gin.Context) {
 		if name == "" {
 			name = id
 		}
+		username, accountLabel := buildPluginStorageAccountLabel(inst)
 		addItem(storageSummary{
-			ID:          id,
-			Name:        name,
-			Type:        inst.Type,
-			Enabled:     inst.Enabled,
-			BaseURL:     inst.BaseURL,
-			RootPath:    inst.RootPath,
-			StreamMode:  inst.StreamMode,
-			InsecureTLS: inst.InsecureTLS,
+			ID:           id,
+			Name:         name,
+			Type:         inst.Type,
+			Enabled:      inst.Enabled,
+			BaseURL:      inst.BaseURL,
+			RootPath:     inst.RootPath,
+			Username:     username,
+			AccountLabel: accountLabel,
+			IsDefault:    inst.Enabled && matchesResolvedDefaultStorage(defaultStorageID, id, name, nil),
+			StreamMode:   inst.StreamMode,
+			InsecureTLS:  inst.InsecureTLS,
 		})
 	}
-	for idx, mc := range cfg.Cookies.MainCookies {
-		if !mc.Enabled || strings.TrimSpace(mc.Cookie) == "" || strings.Contains(mc.Cookie, "请填写") {
-			continue
-		}
-		name := strings.TrimSpace(mc.Name)
-		if name == "" {
-			name = fmt.Sprintf("cookie#%d", idx+1)
-		}
+	for _, acc := range cfg.LogicalMain115Accounts() {
 		addItem(storageSummary{
-			ID:      name,
-			Name:    name,
-			Type:    "115",
-			Enabled: true,
+			ID:           acc.Name,
+			Name:         acc.Name,
+			Type:         "115",
+			Enabled:      true,
+			UID:          strings.TrimSpace(acc.UID),
+			CookieCount:  acc.CookieCount,
+			AccountLabel: build115AccountLabel(acc),
+			IsDefault:    matchesResolvedDefaultStorage(defaultStorageID, acc.Name, acc.Name, acc.Aliases),
+			Aliases:      acc.Aliases,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"storages": items})

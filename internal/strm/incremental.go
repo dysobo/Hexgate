@@ -268,6 +268,8 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 	}
 
 	// Idempotent event_id deduplication when persistence is attached.
+	// Only events actually matched within this task's subtree are marked processed
+	// so sibling STRM tasks on the same account never lose their own subtree events.
 	activeChanges := page.Changes
 	if persistence != nil && strings.TrimSpace(driverName) != "" && len(page.Changes) > 0 {
 		eventIDs := make([]string, 0, len(page.Changes))
@@ -292,6 +294,7 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 	addedMediaByPath := make(map[string]MediaEntry)
 	addedMetaByPath := make(map[string]MediaEntry)
 	removedMediaPaths := make(map[string]struct{})
+	consumedChanges := make([]vfs.Change, 0, len(activeChanges))
 
 	for _, ch := range activeChanges {
 		if ch.IsDir {
@@ -301,6 +304,7 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 			case vfs.ChangeDirCreated:
 				if parentInScope && ch.RemoteID != "" && strings.TrimSpace(ch.Name) != "" {
 					nextDirs[ch.RemoteID] = joinRemotePath(parentPath, ch.Name)
+					consumedChanges = append(consumedChanges, ch)
 				}
 			case vfs.ChangeMoved, vfs.ChangeRenamed, vfs.ChangeRemoved:
 				if selfInScope || parentInScope {
@@ -315,6 +319,9 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 
 		oldPath, hadOld := nextFiles[ch.RemoteID]
 		parentPath, parentInScope := nextDirs[ch.ParentID]
+		if hadOld || parentInScope {
+			consumedChanges = append(consumedChanges, ch)
+		}
 
 		switch ch.Kind {
 		case vfs.ChangeRemoved:
@@ -381,10 +388,10 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 		}
 		t.mu.Unlock()
 		if persistence != nil && strings.TrimSpace(driverName) != "" {
-			if len(activeChanges) > 0 {
-				_ = persistence.MarkEventsProcessed(strings.TrimSpace(driverName), activeChanges)
+			if len(consumedChanges) > 0 {
+				_ = persistence.MarkEventsProcessed(strings.TrimSpace(driverName), consumedChanges)
 			}
-			_ = persistence.SaveCursorState(strings.TrimSpace(driverName), effectiveGen, nextCursor, int64(len(activeChanges)))
+			_ = persistence.SaveCursorState(strings.TrimSpace(driverName), effectiveGen, nextCursor, int64(len(consumedChanges)))
 		}
 	}
 
@@ -434,7 +441,9 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 		stats.MetadataFailed = fl
 	}
 
-	if allowDeleteOrphans && len(removedMediaPaths) > 0 {
+	// Targeted incremental removal deletes only exact paths removed in the cloud subtree,
+	// so it is safe even when multiple STRM tasks share a common outputDir.
+	if len(removedMediaPaths) > 0 {
 		for remPath := range removedMediaPaths {
 			relPath := RelativeOutputPath(remPath, cleanRoot, task.StripPrefix)
 			if relPath == "" || filepath.Ext(relPath) == "" {
@@ -456,6 +465,66 @@ func (t *IncrementalTracker) TryIncrementalSyncWithGeneration(
 	commitState()
 	stats.Duration = time.Since(startTime).Round(time.Millisecond)
 	return stats, true, nil
+}
+
+// RecordAddedEntries keeps the in-memory incremental baseline aware of newly organized
+// entries written via GenerateForEntries so subsequent life-event deletions/moves resolve cleanly.
+func (t *IncrementalTracker) RecordAddedEntries(driverName, rootPath, outputDir string, drv StrmDriver, entries []MediaEntry) {
+	if t == nil || len(entries) == 0 {
+		return
+	}
+	cleanRoot := cleanRemotePath(rootPath)
+	key := incrementalTaskKey(driverName, rootPath, outputDir)
+	t.mu.Lock()
+	state := t.states[key]
+	t.mu.Unlock()
+	if state == nil {
+		return
+	}
+	// Best-effort resolve remote file/dir IDs so incremental removal events can locate them.
+	if drv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resolvedDirs := make(map[string]string)
+	resolvedFiles := make(map[string]string)
+	for _, entry := range entries {
+		p := cleanRemotePath(entry.Path)
+		if mapped, ok := remapEntryPathToRoot(p, cleanRoot); ok {
+			p = mapped
+		} else {
+			continue
+		}
+		if f, err := drv.GetFileByPath(ctx, p); err == nil && f != nil && f.ID != "" && !f.IsDir() {
+			resolvedFiles[f.ID] = p
+		}
+		parent := cleanRemotePath(filepath.Dir(p))
+		if parent != "" && parent != "." {
+			if d, err := drv.GetFileByPath(ctx, parent); err == nil && d != nil && d.ID != "" && d.IsDir() {
+				resolvedDirs[d.ID] = parent
+			}
+		}
+	}
+	if len(resolvedDirs) == 0 && len(resolvedFiles) == 0 {
+		return
+	}
+	t.mu.Lock()
+	if cur := t.states[key]; cur != nil {
+		if cur.dirMap == nil {
+			cur.dirMap = make(map[string]string)
+		}
+		if cur.fileMap == nil {
+			cur.fileMap = make(map[string]string)
+		}
+		for id, p := range resolvedDirs {
+			cur.dirMap[id] = p
+		}
+		for id, p := range resolvedFiles {
+			cur.fileMap[id] = p
+		}
+	}
+	t.mu.Unlock()
 }
 
 func humanChangeKind(kind vfs.ChangeKind) string {
