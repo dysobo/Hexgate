@@ -288,7 +288,7 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 	clientIP := r.requestClientIP(req)
 	userAgent := normalizeUserAgent(req.UserAgent())
 
-	if req.URL.Path == "/admin/strm-cache" || req.URL.Path == "/admin/strm-cache-load" || req.URL.Path == "/admin/cache/invalidate" || req.URL.Path == "/admin/direct-cache" {
+	if req.URL.Path == "/admin/strm-cache" || req.URL.Path == "/admin/strm-cache-load" || req.URL.Path == "/admin/cache/invalidate" || req.URL.Path == "/admin/direct-cache" || req.URL.Path == "/admin/stream/resolve" {
 		if !isDirectLoopbackRequest(req) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return nil
@@ -304,6 +304,9 @@ func (r *Redir302) ServeHTTP(w http.ResponseWriter, req *http.Request, next cadd
 		}
 		if req.URL.Path == "/admin/direct-cache" {
 			return r.handleDirectCache(w, req)
+		}
+		if req.URL.Path == "/admin/stream/resolve" {
+			return r.handleAdminStreamResolve(w, req)
 		}
 	}
 

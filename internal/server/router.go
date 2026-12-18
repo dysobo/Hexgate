@@ -37,6 +37,13 @@ func registerPublicAPIRoutes(r *gin.Engine) {
 	ptExt.GET("/ping", ptExtensionPingHandler)
 	ptExt.GET("/sites", ptExtensionSitesHandler)
 	ptExt.POST("/cookies", ptExtensionPushCookiesHandler)
+
+	extStorage := r.Group("/api/ext/storage")
+	extStorage.Use(shareAPIAuthMiddleware())
+	extStorage.GET("/instances", handleExtStorageInstances)
+	extStorage.GET("/list", handleExtStorageList)
+	extStorage.POST("/export-tree", handleExtStorageExportTree)
+	extStorage.POST("/stream/resolve", handleExtStorageStreamResolve)
 }
 
 func registerProtectedAPIRoutes(api *gin.RouterGroup) {
@@ -307,6 +314,8 @@ func registerProtectedAPIRoutes(api *gin.RouterGroup) {
 	admin.POST("/mcp", handleMCPEndpoint)
 	admin.POST("/shortcut/token/rotate", rotateShortcutToken)
 	admin.DELETE("/shortcut/token", revokeShortcutToken)
+	admin.POST("/system/share-token/rotate", rotateShareAPIToken)
+	admin.DELETE("/system/share-token", revokeShareAPIToken)
 }
 
 func registerTaskRoutes(group *gin.RouterGroup) {

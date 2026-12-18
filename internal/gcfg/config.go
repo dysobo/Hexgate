@@ -303,11 +303,13 @@ type Open115Entry struct {
 }
 
 type SystemConfig struct {
-	Host          string `yaml:"host" json:"host"`
-	PublicHost    string `yaml:"public_host" json:"public_host"`
-	Proxy         string `yaml:"proxy" json:"proxy"`
-	WebhookAPIKey string `yaml:"webhook_api_key" json:"webhook_api_key"`
-	ShortcutToken string `yaml:"shortcut_token" json:"shortcut_token"`
+	Host              string   `yaml:"host" json:"host"`
+	PublicHost        string   `yaml:"public_host" json:"public_host"`
+	Proxy             string   `yaml:"proxy" json:"proxy"`
+	WebhookAPIKey     string   `yaml:"webhook_api_key" json:"webhook_api_key"`
+	ShortcutToken     string   `yaml:"shortcut_token" json:"shortcut_token"`
+	ShareAPIToken     string   `yaml:"share_api_token,omitempty" json:"share_api_token,omitempty"`
+	ShareAllowedPaths []string `yaml:"share_allowed_paths,omitempty" json:"share_allowed_paths,omitempty"`
 }
 
 type EmbyConfig struct {
